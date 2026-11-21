@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from ..errors import ApiError
 from .core import Dispatcher, Request, parse_multipart
 from .routes import ROUTES
+from .static_files import SECURITY_HEADERS, frontend_root, resolve_static_file
 
 
 def cors_headers(origin: str | None, allowed: tuple[str, ...]) -> dict:
@@ -29,6 +31,7 @@ def build_request(method: str, target: str, headers: dict, body: bytes, client: 
 def make_server(ctx, host: str | None = None, port: int | None = None) -> ThreadingHTTPServer:
     dispatch = Dispatcher(ctx, ROUTES)
     allowed = ctx.settings.cors_origins
+    static_root = frontend_root()
 
     class H(BaseHTTPRequestHandler):
         server_version = "Clarix"
@@ -38,22 +41,70 @@ def make_server(ctx, host: str | None = None, port: int | None = None) -> Thread
         def log_message(self, *a):
             pass
 
+        def send_error(self, code, message=None, explain=None):
+            body = f"HTTP {code}".encode("utf-8")
+            self.send_response(code)
+            headers = {**SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8", "Content-Length": str(len(body)),
+                       "Cache-Control": "no-store" if getattr(self, "path", "").startswith("/api/") else "no-cache",
+                       **cors_headers(self.headers.get("Origin") if self.headers else None, allowed)}
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if getattr(self, "command", "") != "HEAD":
+                self.wfile.write(body)
+
         def _send(self, status: int, payload, extra: dict | None = None):
             raw = json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(status)
             for k, v in {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(raw)), "Cache-Control": "no-store",
-                         "X-Content-Type-Options": "nosniff", **cors_headers(self.headers.get("Origin"), allowed), **(extra or {})}.items():
+                         **SECURITY_HEADERS, **cors_headers(self.headers.get("Origin"), allowed), **(extra or {})}.items():
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_static(self, status: int, body: bytes, content_type: str):
+            self.send_response(status)
+            headers = {**SECURITY_HEADERS, "Content-Type": content_type, "Content-Length": str(len(body)), "Cache-Control": "no-cache",
+                       **cors_headers(self.headers.get("Origin"), allowed)}
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _serve_static(self):
+            path = unquote(urlsplit(self.path).path)
+            if path.startswith("/api/") or path == "/health":
+                return False
+            file_path = resolve_static_file(static_root, path)
+            if file_path is None:
+                self._send_static(404, b"Not found", "text/plain; charset=utf-8")
+                return True
+            try:
+                body = file_path.read_bytes()
+            except OSError:
+                self._send_static(404, b"Not found", "text/plain; charset=utf-8")
+                return True
+            content_type, _ = mimetypes.guess_type(file_path.name)
+            if content_type is None:
+                content_type = "application/octet-stream"
+            if content_type.startswith("text/") or content_type in ("application/javascript", "application/json", "image/svg+xml"):
+                content_type += "; charset=utf-8"
+            self._send_static(200, body, content_type)
+            return True
+
         def _handle(self):
             if self.command == "OPTIONS":
                 self.send_response(204)
+                for k, v in SECURITY_HEADERS.items():
+                    self.send_header(k, v)
+                self.send_header("Cache-Control", "no-store")
                 for k, v in cors_headers(self.headers.get("Origin"), allowed).items():
                     self.send_header(k, v)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+                return
+            if self.command in ("GET", "HEAD") and self._serve_static():
                 return
             headers = {k.lower(): v for k, v in self.headers.items()}
             try:
@@ -77,6 +128,13 @@ def make_server(ctx, host: str | None = None, port: int | None = None) -> Thread
                 return self._send(e.status, {"error": {"code": e.code, "message": e.message}})
             status, payload, extra = dispatch(req)
             self._send(status, payload, extra)
+
+        def do_HEAD(self):
+            if not self._serve_static():
+                self.send_response(405)
+                for key, value in {**SECURITY_HEADERS, "Allow": "GET, POST, PUT, PATCH, DELETE, OPTIONS", "Content-Length": "0", "Cache-Control": "no-store"}.items():
+                    self.send_header(key, value)
+                self.end_headers()
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _handle
 

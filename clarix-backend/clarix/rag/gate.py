@@ -28,7 +28,8 @@ class RagGate:
                     if pol.decision == "REQUIRE_APPROVAL" and not ap_id:
                         ap_id = ctx.approvals.create(action=f"Read {ch['classification']} document {ch['doc']} for retrieval", tool="Local RAG", resource=ch["doc"],
                                                      risk="HIGH", classification=ch["classification"], requester=f"Agent Reasoning Core ({actor})",
-                                                     pending={"kind": "rag_read", "doc": ch["doc"]})["id"]
+                                                     pending={"kind": "rag_read", "doc": ch["doc"]}, policy_id=pol.primary,
+                                                     reason="; ".join(pol.reasons))["id"]
                     withheld[ch["doc"]] = ap_id
                     if ap_id:
                         approval_ids.append(ap_id)

@@ -64,11 +64,12 @@ class FakeOllama:
 class Env(unittest.TestCase):
     """Fresh data dir + Context + fake Ollama per test."""
     tokens: dict = {}
+    roles: dict = {}
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="clarix_t_"))
         self.fake = FakeOllama()
-        self.settings = Settings(data_dir=self.tmp, ollama_url=self.fake.url, api_tokens=dict(self.tokens), approval_timeout_s=30, rate_limit_per_min=1000,
+        self.settings = Settings(data_dir=self.tmp, ollama_url=self.fake.url, api_tokens=dict(self.tokens), api_roles=dict(self.roles), approval_timeout_s=30, rate_limit_per_min=1000,
                                  rag_min_score_neural=0.08, rag_min_score_lexical=0.08)  # the fake's word-hash vectors score lower than real embeddings
         self.ctx = Context(self.settings, install_guard=True)
         self.addCleanup(self._clean)

@@ -73,6 +73,8 @@ class Agent:
                                          {"step": "Egress", "detail": "No inference, no tools invoked", "ok": True}])
             ctx.audit.append(user=actor, action=f"Blocked prompt: {verdict.category}", component="Prompt Injection", risk=verdict.risk_label,
                              decision="BLOCK", classification=verdict.classification, payload=f"agent:{req_id}:blocked:{verdict.category}")
+            if verdict.risk_label in ("HIGH", "CRITICAL"):
+                ctx.slack.emit("injection_blocked", verdict.risk_label)
             ms = int((time.perf_counter() - t0) * 1000)
             ctx.metrics.log_request("agent", "BLOCK", model, ms)
             text = f"Request blocked before inference: {verdict.reason} No model call was made and no tool was invoked."

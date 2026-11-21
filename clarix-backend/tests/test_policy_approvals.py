@@ -1,5 +1,10 @@
 import time
+import sqlite3
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from clarix.security.policy import ActionContext
 from clarix.security.taint import TaintContext
@@ -81,6 +86,19 @@ class PolicyAndTools(Env):
 class Approvals(Env):
     def shell(self): return self.ctx.runtime.invoke("shell", "uname -s", actor="agent")
 
+    def test_missing_shell_binary_returns_error_and_audits_failed_execution(self):
+        request = self.shell()
+        with patch("clarix.tools.sandbox.platform.system", return_value="Linux"), \
+             patch("clarix.tools.sandbox.subprocess.run", side_effect=FileNotFoundError("uname missing")):
+            resolved = self.ctx.approvals.resolve(request.approval_id, "APPROVED", "alice", role="operator")
+        self.assertEqual((resolved["status"], resolved["resolvedBy"]), ("APPROVED", "alice"))
+        self.assertIn("Required command 'uname' is not available", resolved["result"])
+        failures = [entry for entry in self.ctx.audit.list() if "execution failed" in entry["action"].lower()]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual((failures[0]["user"], failures[0]["decision"]), ("agent", "BLOCK"))
+        self.assertTrue(self.ctx.audit.verify()["ok"])
+
+    @unittest.skipIf(sys.platform == "win32", "requires Linux or WSL: Unix shell command")
     def test_suspend_then_approve_resumes_the_exact_action(self):
         r = self.shell()
         self.assertEqual(r.decision, "REQUIRE_APPROVAL"); self.assertIsNotNone(r.approval_id)
@@ -126,11 +144,25 @@ class Approvals(Env):
             with self.assertRaises(Exception):
                 self.ctx.approvals.resolve(r.approval_id, dec, op)
 
+    @unittest.skipIf(sys.platform == "win32", "requires Linux or WSL: Unix shell command")
     def test_every_step_is_audited_and_chain_valid(self):
         r = self.shell(); self.ctx.approvals.resolve(r.approval_id, "APPROVED", "alice")
         acts = " | ".join(self.audit_actions())
         self.assertIn("Approval requested", acts); self.assertIn("Approved AP-0001", acts)
         self.assertTrue(self.ctx.audit.verify()["ok"])
+
+    def test_existing_approval_rows_are_migrated_with_new_metadata_columns(self):
+        path = Path(tempfile.mkdtemp()) / "legacy.db"
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE approvals(seq INTEGER PRIMARY KEY, id TEXT, created_at TEXT, expires_at REAL, risk TEXT, classification TEXT, action TEXT, tool TEXT, resource TEXT, requester TEXT, status TEXT, resolved_at TEXT, resolved_by TEXT, note TEXT, pending_json TEXT, result TEXT)")
+        conn.commit(); conn.close()
+        from clarix.db import Database
+        db = Database(path)
+        try:
+            columns = {row["name"] for row in db.conn().execute("PRAGMA table_info(approvals)")}
+            self.assertIn("policy_id", columns); self.assertIn("reason", columns)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

@@ -21,11 +21,15 @@ from ..netutil import is_loopback_host
 
 RULE = "POL-001 (Air-Gap Isolation)"
 _subsystem: contextvars.ContextVar[str] = contextvars.ContextVar("clarix_subsystem", default="unknown")
+_slack_notifier = threading.local()
+_slack_ips = threading.local()
 _PORT_LABEL = {443: "HTTPS", 80: "HTTP", 53: "DNS", 25: "SMTP", 587: "SMTP", 22: "SSH", 21: "FTP"}
 
 
 class AirGapViolation(OSError):
-    pass
+    def __init__(self, *args, reason_code: str = "guard_blocked"):
+        super().__init__(*args)
+        self.reason_code = reason_code
 
 
 @contextmanager
@@ -65,9 +69,10 @@ def _report(host: str, port: int, sock_type: int | None) -> None:
             pass
 
 
-def _deny(host: str, port: int, sock_type: int | None):
+def _deny(host: str, port: int, sock_type: int | None, reason_code: str = "guard_blocked"):
     _report(host, port, sock_type)
-    raise AirGapViolation(errno.ENETUNREACH, f"Air-gap: outbound connection to {host}:{port} is denied")
+    # The exception carries only a stable code; callers must not log its details.
+    raise AirGapViolation(errno.ENETUNREACH, "Air-gap outbound connection denied", reason_code=reason_code)
 
 
 def _host_ok(host) -> bool:
@@ -86,6 +91,38 @@ def _addr_parts(address):
     return None, 0  # AF_UNIX / unknown: local IPC only
 
 
+def _slack_notifier_scope():
+    """Narrow temporary permission used only by the Slack notifier worker."""
+    class Scope:
+        def __enter__(self):
+            self.old = getattr(_slack_notifier, "active", False)
+            _slack_notifier.active = True
+            _slack_ips.values = set()
+        def __exit__(self, *_):
+            _slack_notifier.active = self.old
+            _slack_ips.values = set()
+    return Scope()
+
+
+def _slack_lookup(host, port):
+    return (getattr(_slack_notifier, "active", False) and
+            isinstance(host, str) and host.lower().rstrip(".") == "hooks.slack.com" and
+            (port == 443 or port == "443"))
+
+
+def _remember_slack_addresses(results):
+    values = getattr(_slack_ips, "values", set())
+    for row in results:
+        address = row[4]
+        if isinstance(address, tuple) and address:
+            try:
+                values.add(ipaddress.ip_address(address[0]).compressed)
+            except ValueError:
+                pass
+    _slack_ips.values = values
+    return results
+
+
 def install(enforce: bool = True) -> None:
     with _State.lock:
         _State.enforce = enforce
@@ -94,16 +131,30 @@ def install(enforce: bool = True) -> None:
         o = _State.originals
         o["connect"], o["connect_ex"], o["sendto"] = socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto
         o["getaddrinfo"], o["gethostbyname"], o["gethostbyname_ex"] = socket.getaddrinfo, socket.gethostbyname, socket.gethostbyname_ex
+        # socket.create_connection resolves through a module global captured at import time,
+        # not through socket.getaddrinfo's attribute. Patch that reference too, or DNS bypasses
+        # our policy wrapper and the later connect has no notifier-resolved address to authorize.
+        o["create_connection_getaddrinfo"] = socket.create_connection.__globals__.get("getaddrinfo")
 
         def connect(self, address):
             host, port = _addr_parts(address)
-            if _State.enforce and host is not None and not _host_ok(host):
+            ip = ""
+            try: ip = ipaddress.ip_address(host).compressed
+            except (ValueError, TypeError): pass
+            allowed_slack = (getattr(_slack_notifier, "active", False) and port == 443 and
+                             bool(ip) and ip in getattr(_slack_ips, "values", set()))
+            if _State.enforce and host is not None and not _host_ok(host) and not allowed_slack:
                 _deny(host, port, self.type)
             return o["connect"](self, address)
 
         def connect_ex(self, address):
             host, port = _addr_parts(address)
-            if _State.enforce and host is not None and not _host_ok(host):
+            ip = ""
+            try: ip = ipaddress.ip_address(host).compressed
+            except (ValueError, TypeError): pass
+            allowed_slack = (getattr(_slack_notifier, "active", False) and port == 443 and
+                             bool(ip) and ip in getattr(_slack_ips, "values", set()))
+            if _State.enforce and host is not None and not _host_ok(host) and not allowed_slack:
                 _deny(host, port, self.type)
             return o["connect_ex"](self, address)
 
@@ -114,22 +165,29 @@ def install(enforce: bool = True) -> None:
             return o["sendto"](self, data, *args)
 
         def getaddrinfo(host, port, *a, **kw):
-            if _State.enforce and not _host_ok(host):
-                _deny(host, port if isinstance(port, int) else 0, None)  # refused BEFORE any DNS query leaves
-            return o["getaddrinfo"](host, port, *a, **kw)
+            if _State.enforce and not _host_ok(host) and not _slack_lookup(host, port):
+                _deny(host, port if isinstance(port, int) else 0, None, "dns_blocked")  # refused BEFORE any DNS query leaves
+            result = o["getaddrinfo"](host, port, *a, **kw)
+            return _remember_slack_addresses(result) if _slack_lookup(host, port) else result
 
         def gethostbyname(host):
-            if _State.enforce and not _host_ok(host):
+            if _State.enforce and not _host_ok(host) and not _slack_lookup(host, 443):
                 _deny(host, 0, None)
-            return o["gethostbyname"](host)
+            result = o["gethostbyname"](host)
+            if _slack_lookup(host, 443): _remember_slack_addresses([(None, None, None, None, (result, 443))])
+            return result
 
         def gethostbyname_ex(host):
-            if _State.enforce and not _host_ok(host):
+            if _State.enforce and not _host_ok(host) and not _slack_lookup(host, 443):
                 _deny(host, 0, None)
-            return o["gethostbyname_ex"](host)
+            result = o["gethostbyname_ex"](host)
+            if _slack_lookup(host, 443): _remember_slack_addresses([(None, None, None, None, (ip, 443)) for ip in result[2]])
+            return result
 
         socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto = connect, connect_ex, sendto
         socket.getaddrinfo, socket.gethostbyname, socket.gethostbyname_ex = getaddrinfo, gethostbyname, gethostbyname_ex
+        if o["create_connection_getaddrinfo"] is not None:
+            socket.create_connection.__globals__["getaddrinfo"] = getaddrinfo
         _State.installed = True
 
 
@@ -141,6 +199,8 @@ def uninstall() -> None:
         o = _State.originals
         socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto = o["connect"], o["connect_ex"], o["sendto"]
         socket.getaddrinfo, socket.gethostbyname, socket.gethostbyname_ex = o["getaddrinfo"], o["gethostbyname"], o["gethostbyname_ex"]
+        if o.get("create_connection_getaddrinfo") is not None:
+            socket.create_connection.__globals__["getaddrinfo"] = o["create_connection_getaddrinfo"]
         _State.installed = False
 
 

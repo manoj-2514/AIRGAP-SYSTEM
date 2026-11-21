@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS approvals(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL, expires_at REAL NOT NULL,
   risk TEXT NOT NULL, classification TEXT NOT NULL, action TEXT NOT NULL, tool TEXT NOT NULL, resource TEXT NOT NULL,
   requester TEXT NOT NULL, status TEXT NOT NULL, resolved_at TEXT, resolved_by TEXT, note TEXT,
+  policy_id TEXT, reason TEXT NOT NULL DEFAULT '',
   pending_json TEXT, result TEXT);
 CREATE TABLE IF NOT EXISTS threats(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, category TEXT NOT NULL, timestamp TEXT NOT NULL,
@@ -59,6 +60,14 @@ class Database:
         self._all: list[sqlite3.Connection] = []
         self._lock = threading.Lock()
         self.conn().executescript(SCHEMA)
+        self._migrate_approvals()
+
+    def _migrate_approvals(self) -> None:
+        columns = {r["name"] for r in self.conn().execute("PRAGMA table_info(approvals)")}
+        if "policy_id" not in columns:
+            self.conn().execute("ALTER TABLE approvals ADD COLUMN policy_id TEXT")
+        if "reason" not in columns:
+            self.conn().execute("ALTER TABLE approvals ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
 
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "c", None)

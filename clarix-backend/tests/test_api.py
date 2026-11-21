@@ -1,6 +1,6 @@
 import json
-import os
 import re
+import sys
 import threading
 import unittest
 import urllib.error
@@ -12,9 +12,8 @@ from clarix.web.stdlib_server import make_server
 from tests.helpers import Env
 
 TOKEN = "t" * 24
-_HERE = Path(__file__).resolve()
-_NESTED, _SIBLING = _HERE.parents[2], _HERE.parents[2] / "clarix-ai"  # backend inside the frontend folder, or next to it
-FE = Path(os.environ.get("CLARIX_FRONTEND_DIR", _NESTED if (_NESTED / "src/services").is_dir() else _SIBLING))
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+FRONTEND = PROJECT_ROOT / "frontend"
 
 
 class ApiBase(Env):
@@ -37,6 +36,14 @@ class ApiBase(Env):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}"), dict(e.headers)
 
+    def call_raw(self, path):
+        req = urllib.request.Request(self.base + path, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                return response.status, response.read(), dict(response.headers)
+        except urllib.error.HTTPError as error:
+            return error.code, error.read(), dict(error.headers)
+
 
 def multipart(fields, files):
     b = "----clarixtest"
@@ -53,6 +60,10 @@ class DevMode(ApiBase):
         s, b, _ = self.call("GET", "/health")
         self.assertEqual((s, b["status"], b["authRequired"]), (200, "ok", False))
         self.assertTrue(b["airgapGuard"]["enforcing"])
+
+    def test_dev_session_has_a_local_admin_identity(self):
+        s, b, _ = self.call("GET", "/api/session")
+        self.assertEqual((s, b), (200, {"role": "admin", "name": "dev-operator"}))
 
     def test_overview_matches_frontend_type(self):
         s, b, _ = self.call("GET", "/api/overview")
@@ -109,9 +120,25 @@ class DevMode(ApiBase):
         self.assertEqual(r["decision"], "REQUIRE_APPROVAL")
         s, lst, _ = self.call("GET", "/api/approvals")
         a = lst[0]
-        self.assertTrue({"id", "createdAt", "risk", "classification", "action", "tool", "resource", "requester", "status"} <= set(a))
+        self.assertTrue({"id", "createdAt", "requestedAt", "policyId", "reason", "risk", "classification", "action", "tool", "resource", "requester", "status"} <= set(a))
+        # POL-003 matches first because shell permission is RESTRICTED; POL-004
+        # also requires approval because the shell tool is HIGH risk.
+        self.assertEqual(a["policyId"], "POL-003")
+        self.assertIn("POL-003", a["reason"])
+        self.assertIn("POL-004", a["reason"])
+        self.assertTrue(a["reason"]); self.assertEqual(a["requestedAt"], a["createdAt"])
         s, done, _ = self.call("POST", f"/api/approvals/{a['id']}/resolve", {"decision": "APPROVED", "note": "ok"})
         self.assertEqual((s, done["status"], done["resolvedBy"]), (200, "APPROVED", "dev-operator"))
+        self.assertIn("result", done)
+        resolution = next(event for event in self.ctx.audit.list() if "Approved " in event["action"])
+        self.assertEqual(resolution["user"], "dev-operator")
+        self.assertIn("role: admin", resolution["action"])
+        self.assertIn("role=admin", resolution["payload"])
+        if sys.platform == "win32":
+            self.assertIn("This tool needs Linux or WSL", done["result"])
+            self.assertIn("execution-failed", " ".join(e["payload"] for e in self.ctx.audit.list()))
+        else:
+            self.assertTrue(done["result"].startswith("OK:"), done["result"])
         self.assertEqual(self.call("POST", f"/api/approvals/{a['id']}/resolve", {"decision": "DENIED"})[0], 409)
         self.assertEqual(self.call("POST", "/api/approvals/AP-9999/resolve", {"decision": "DENIED"})[0], 404)
         self.assertEqual(self.call("POST", f"/api/approvals/{a['id']}/resolve", {"decision": "MAYBE"})[0], 400)
@@ -211,6 +238,26 @@ class DevMode(ApiBase):
         with urllib.request.urlopen(req) as r:
             self.assertEqual(r.status, 204); self.assertIn("Authorization", r.headers["Access-Control-Allow-Headers"])
 
+    def test_frontend_and_security_headers_are_served_same_origin(self):
+        s, body, headers = self.call_raw("/")
+        self.assertEqual(s, 200); self.assertIn(b"Clarix", body)
+        self.assertEqual(headers.get("Content-Type"), "text/html; charset=utf-8")
+        self.assertIn("script-src 'self'", headers.get("Content-Security-Policy", ""))
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(headers.get("Referrer-Policy"), "no-referrer")
+        css_status, _, css_headers = self.call_raw("/css/tokens.css")
+        self.assertEqual(css_status, 200); self.assertIn("Content-Security-Policy", css_headers)
+
+    def test_api_responses_have_security_headers_and_no_store(self):
+        s, _, headers = self.call("GET", "/api/overview")
+        self.assertEqual(s, 200); self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+
+    def test_static_path_traversal_is_not_served(self):
+        s, _, headers = self.call_raw("/%2e%2e/clarix-backend/README.md")
+        self.assertEqual(s, 404); self.assertIn("Content-Security-Policy", headers)
+
     def test_simulate_disabled_in_production_mode(self):
         object.__setattr__(self.settings, "demo_endpoints", False)
         self.assertEqual(self.call("POST", "/api/approvals/simulate", {})[0], 404)
@@ -237,6 +284,68 @@ class AuthMode(ApiBase):
         self.assertTrue(self.settings.auth_enabled)
 
 
+class RoleMode(ApiBase):
+    tokens = {"a" * 24: "Ada", "o" * 24: "Omar", "v" * 24: "Vera"}
+    roles = {"a" * 24: "admin", "o" * 24: "operator", "v" * 24: "viewer"}
+
+    def auth(self, token): return {"Authorization": f"Bearer {token}"}
+
+    def test_session_returns_identity_and_role(self):
+        s, session, _ = self.call("GET", "/api/session", headers=self.auth("v" * 24))
+        self.assertEqual((s, session), (200, {"role": "viewer", "name": "Vera"}))
+
+    def test_viewer_is_read_only_and_admin_controls_are_protected(self):
+        self.assertEqual(self.call("GET", "/api/policies", headers=self.auth("v" * 24))[0], 200)
+        self.assertEqual(self.call("PATCH", "/api/policies/POL-001", {"enabled": False}, headers=self.auth("v" * 24))[0], 403)
+        self.assertEqual(self.call("PATCH", "/api/policies/POL-001", {"enabled": False}, headers=self.auth("o" * 24))[0], 403)
+        self.assertEqual(self.call("PATCH", "/api/policies/POL-001", {"enabled": False}, headers=self.auth("a" * 24))[0], 200)
+        self.assertEqual(self.call("PUT", "/api/tools/fs/permission", {"level": "WRITE"}, headers=self.auth("v" * 24))[0], 403)
+
+    def test_viewer_cannot_call_mutating_role_protected_endpoints(self):
+        headers = self.auth("v" * 24)
+        attempts = [
+            ("POST", "/api/agent/chat", {"message": "hello"}),
+            ("POST", "/api/security/analyze", {"input": "hello"}),
+            ("POST", "/api/airgap/probe", {"host": "example.test", "port": 443}),
+            ("POST", "/api/taint/scenario", {}),
+            ("POST", "/api/tools/calc/execute", {"input": "1+1"}),
+            ("POST", "/api/approvals/simulate", {}),
+            ("POST", "/api/rag/ingest", {"name": "x.txt", "classification": "PUBLIC", "text": "text"}),
+            ("POST", "/api/ollama/benchmark", {"model": "llama3", "temperature": 0.2, "topP": 0.9}),
+        ]
+        for method, path, body in attempts:
+            self.assertEqual(self.call(method, path, body, headers=headers)[0], 403, path)
+
+    def test_operator_can_resolve_and_audit_contains_name_and_role(self):
+        _, executed, _ = self.call("POST", "/api/tools/shell/execute", {"input": "uname -s"}, headers=self.auth("o" * 24))
+        aid = executed["approvalId"]
+        s, resolved, _ = self.call("POST", f"/api/approvals/{aid}/resolve", {"decision": "DENIED"}, headers=self.auth("o" * 24))
+        self.assertEqual((s, resolved["resolvedBy"]), (200, "Omar"))
+        entry = self.ctx.audit.list()[-1]
+        self.assertEqual(entry["user"], "Omar")
+        self.assertIn("role: operator", entry["action"])
+        self.assertIn("role=operator", entry["payload"])
+        self.assertTrue(self.ctx.audit.verify()["ok"])
+
+    def test_viewer_cannot_resolve_an_approval(self):
+        _, executed, _ = self.call("POST", "/api/tools/shell/execute", {"input": "uname -s"}, headers=self.auth("o" * 24))
+        status, _, _ = self.call("POST", f"/api/approvals/{executed['approvalId']}/resolve", {"decision": "DENIED"}, headers=self.auth("v" * 24))
+        self.assertEqual(status, 403)
+
+
+class FailedLogin(ApiBase):
+    tokens = {"s" * 24: "Admin"}
+    roles = {"s" * 24: "admin"}
+
+    def test_failed_session_logins_are_rate_limited_and_audited_without_token(self):
+        bad_token = "wrong-secret-token-value"
+        statuses = [self.call("GET", "/api/session", headers={"Authorization": f"Bearer {bad_token}"})[0] for _ in range(6)]
+        self.assertEqual(statuses, [401, 401, 401, 401, 401, 429])
+        events = [e for e in self.ctx.audit.list() if e["component"] == "Authentication"]
+        self.assertEqual(len(events), 5)
+        self.assertNotIn(bad_token, json.dumps(events))
+
+
 class RateLimit(ApiBase):
     def test_chat_is_rate_limited(self):
         self.srv_limiter = None
@@ -251,20 +360,47 @@ class RateLimit(ApiBase):
         self.assertEqual(codes, [200, 200, 200, 429, 429]); assert Dispatcher
 
 
-class FrontendContract(unittest.TestCase):
-    @unittest.skipUnless((FE / "src/services").is_dir(), "frontend not found next to backend (set CLARIX_FRONTEND_DIR)")
+class FrontendContract(Env):
     def test_every_endpoint_the_frontend_calls_exists(self):
-        pat = re.compile(r"request(?:<[^>]*>)?\(\s*[`'\"](/[^`'\"]*)[`'\"]\s*(?:,\s*\{([^}]*)\})?", re.S)
+        """Check frontend API literals against both server adapters' registered routes."""
+        api_files = [FRONTEND / "js" / "api.js", *sorted((FRONTEND / "js" / "pages").glob("*.js"))]
+        absent = [str(path.relative_to(PROJECT_ROOT)) for path in api_files if not path.is_file()]
+        self.assertEqual(absent, [], f"Plain frontend API contract files are missing: {absent}")
+
+        call = re.compile(r"\bapi\s*\(\s*(['`\"])(?P<path>/(?:api/|health(?:[/?]|$))[^'`\"]*)\1")
         found = []
-        for f in (FE / "src/services").glob("*.ts"):
-            for m in pat.finditer(f.read_text()):
-                path = re.sub(r"\$\{\w+\}", lambda x: "{id}", m.group(1))
-                meth = re.search(r"method:\s*'(\w+)'", m.group(2) or "")
-                found.append(((meth.group(1) if meth else "GET"), path.split("?")[0], f.name))
-        self.assertGreater(len(found), 15)
-        have = {(r.method, re.sub(r"\{\w+\}", "{id}", r.path)) for r in ROUTES}
-        missing = [(m, p, f) for m, p, f in found if (m, p) not in have]
-        self.assertEqual(missing, [])
+        for file in api_files:
+            for line_no, line in enumerate(file.read_text(encoding="utf-8").splitlines(), 1):
+                for match in call.finditer(line):
+                    path = re.sub(r"\$\{[^}]+\}", "{}", match.group("path")).split("?", 1)[0]
+                    tail = line[match.end():]
+                    method_match = re.search(r"\bmethod\s*:\s*(['\"])([A-Z]+)\1", tail)
+                    method = method_match.group(2) if method_match else "GET"
+                    found.append((method, path, f"{file.relative_to(PROJECT_ROOT)}:{line_no}"))
+
+        self.assertTrue(found, f"No backend API calls were extracted from {api_files}.")
+        normalize = lambda path: re.sub(r"\{[^/{}]+\}", "{}", path)
+        stdlib_routes = {(route.method, normalize(route.path)) for route in ROUTES}
+        from clarix.web import stdlib_server
+        self.assertEqual({(route.method, normalize(route.path)) for route in stdlib_server.ROUTES}, stdlib_routes,
+                         "The stdlib server route table differs from clarix.web.routes.ROUTES.")
+
+        from clarix.web.asgi import create_fastapi_app
+        app = create_fastapi_app(self.ctx)
+        fastapi_routes = {
+            (method, normalize(route.path))
+            for route in app.routes
+            if getattr(route, "path", "").startswith("/api/") or getattr(route, "path", "") == "/health"
+            for method in getattr(route, "methods", set())
+        }
+        missing = [
+            {"method": method, "path": path, "source": source,
+             "stdlib": (method, normalize(path)) in stdlib_routes,
+             "fastapi": (method, normalize(path)) in fastapi_routes}
+            for method, path, source in found
+            if (method, normalize(path)) not in stdlib_routes or (method, normalize(path)) not in fastapi_routes
+        ]
+        self.assertEqual(missing, [], f"Frontend API call(s) have no matching backend route: {missing}")
 
 
 if __name__ == "__main__":

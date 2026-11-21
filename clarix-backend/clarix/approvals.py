@@ -37,26 +37,34 @@ class Approvals:
     def __init__(self, db: Database, audit: AuditLog, timeout_s: int, grants: Grants):
         self.db, self.audit, self.timeout, self.grants = db, audit, timeout_s, grants
         self.resume_tool: Callable[..., object] | None = None  # set by Context
+        self.on_create: Callable[..., object] | None = None
 
     def create(self, *, action: str, tool: str, resource: str, risk: str, classification: str, requester: str,
-               pending: dict | None = None) -> dict:
+               pending: dict | None = None, policy_id: str | None = None, reason: str = "") -> dict:
         with self.db.tx() as c:
             last = c.execute("SELECT MAX(seq) m FROM approvals").fetchone()["m"] or 0
             seq = last + 1
             aid = f"AP-{seq:04d}"
             now = time.time()
             c.execute(
-                "INSERT INTO approvals(seq,id,created_at,expires_at,risk,classification,action,tool,resource,requester,status,pending_json)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,'PENDING',?)",
-                (seq, aid, utcstamp(now), now + self.timeout, risk, classification, action[:300], tool, resource[:300], requester, json.dumps(pending) if pending else None))
+                "INSERT INTO approvals(seq,id,created_at,expires_at,risk,classification,action,tool,resource,requester,status,pending_json,policy_id,reason)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,'PENDING',?,?,?)",
+                (seq, aid, utcstamp(now), now + self.timeout, risk, classification, action[:300], tool, resource[:300], requester,
+                 json.dumps(pending) if pending else None, policy_id, reason[:500]))
         self.audit.append(user=requester, action=f"Approval requested: {action[:200]}", component="Human Approval", risk=risk,
                           decision="REQUIRE_APPROVAL", classification=classification, payload=f"approval:{aid}:pending")
+        if self.on_create:
+            ids = {"approvalId": aid}
+            if policy_id:
+                ids["policyId"] = policy_id
+            self.on_create("approval_pending", "MEDIUM" if risk == "LOW" else risk, ids)
         return self.get(aid)
 
     @staticmethod
     def _view(r) -> dict:
-        v = {"id": r["id"], "createdAt": r["created_at"], "risk": r["risk"], "classification": r["classification"], "action": r["action"],
-             "tool": r["tool"], "resource": r["resource"], "requester": r["requester"], "status": r["status"], "expiresAt": r["expires_at"]}
+        v = {"id": r["id"], "createdAt": r["created_at"], "requestedAt": r["created_at"], "risk": r["risk"], "classification": r["classification"], "action": r["action"],
+             "tool": r["tool"], "resource": r["resource"], "requester": r["requester"], "status": r["status"], "expiresAt": r["expires_at"],
+             "policyId": r["policy_id"], "reason": r["reason"] or "Reason was not recorded for this request."}
         for k, col in (("resolvedAt", "resolved_at"), ("resolvedBy", "resolved_by"), ("note", "note"), ("result", "result")):
             if r[col]:
                 v[k] = r[col]
@@ -89,7 +97,7 @@ class Approvals:
         self.expire_stale()
         return self.db.one("SELECT COUNT(*) n FROM approvals WHERE status='PENDING'")["n"]
 
-    def resolve(self, aid: str, decision: str, operator: str, note: str | None = None) -> dict:
+    def resolve(self, aid: str, decision: str, operator: str, note: str | None = None, role: str = "operator") -> dict:
         if decision not in ("APPROVED", "DENIED"):
             raise ApiError(400, "bad_request", "decision must be APPROVED or DENIED")
         if not operator:
@@ -102,9 +110,9 @@ class Approvals:
                         (decision, utcstamp(), operator, (note or "")[:300] or None, aid))
         if cur.rowcount == 0:
             raise conflict(f"{aid} is already {self.get(aid)['status']}")
-        self.audit.append(user=operator, action=f"{'Approved' if decision == 'APPROVED' else 'Denied'} {aid}", component="Human Approval",
+        self.audit.append(user=operator, action=f"{'Approved' if decision == 'APPROVED' else 'Denied'} {aid} (role: {role})", component="Human Approval",
                           risk=row["risk"], decision="ALLOW" if decision == "APPROVED" else "BLOCK", classification=row["classification"],
-                          payload=f"approval:{aid}:{decision}")
+                          payload=f"approval:{aid}:{decision}:role={role}")
         if decision == "APPROVED" and row["pending_json"]:
             self._resume(aid, json.loads(row["pending_json"]), operator)
         return self.get(aid)
@@ -116,7 +124,14 @@ class Approvals:
             self.grants.grant(pending["doc"], operator)
             result = f"Read access to {pending['doc']} granted for {self.grants.ttl // 60} minutes."
         elif kind == "tool" and self.resume_tool:
-            r = self.resume_tool(pending["tool"], pending["input"], pending.get("actor", "agent"), pending.get("taint_class", "PUBLIC"))
-            result = f"{'OK' if r.ok else 'FAILED'}: {r.output}"[:2000]
+            try:
+                r = self.resume_tool(pending["tool"], pending["input"], pending.get("actor", "agent"), pending.get("taint_class", "PUBLIC"))
+                result = f"{'OK' if r.ok else 'FAILED'}: {r.output}"[:2000]
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"[:1000]
+                self.audit.append(user=operator, action=f"Execution failed while resuming approval {aid}: {error}",
+                                  component="Human Approval", risk=self.get(aid)["risk"], decision="BLOCK",
+                                  classification=self.get(aid)["classification"], payload=f"approval:{aid}:execution-failed")
+                result = f"FAILED: Tool execution error: {error}"[:2000]
         if result:
             self.db.x("UPDATE approvals SET result=? WHERE id=?", (result, aid))

@@ -30,6 +30,9 @@ def load_dotenv(path: Path, env: dict) -> list[str]:
             val = val[1:-1]
         else:
             val = val.split(" #", 1)[0].strip()
+        # Slack webhook credentials are process-environment-only; never load them from .env.
+        if key == "CLARIX_SLACK_WEBHOOK_URL":
+            continue
         if key and key not in env:
             env[key] = val
             loaded.append(key)
@@ -51,6 +54,8 @@ class Settings:
     embed_backend: str = "auto"  # auto | ollama | hash
     cors_origins: tuple[str, ...] = ("http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173", "http://127.0.0.1:4173")
     api_tokens: dict = field(default_factory=dict)  # token -> operator id; empty = dev mode (no auth)
+    api_roles: dict = field(default_factory=dict)  # token -> admin | operator | viewer
+    failed_login_limit_per_min: int = 5
     approval_timeout_s: int = 300
     airgap_enforce: bool = True
     demo_endpoints: bool = True
@@ -61,6 +66,8 @@ class Settings:
     chat_timeout_s: float = 120.0
     rag_min_score_neural: float = 0.30   # cosine; drops clearly irrelevant passages. Tune for your embedding model
     rag_min_score_lexical: float = 0.10  # for the word-overlap fallback embedder
+    slack_webhook_url: str = field(default="", repr=False)
+    slack_enabled: bool = False
 
     @property
     def workspace(self) -> Path:
@@ -81,13 +88,29 @@ class Settings:
                 load_dotenv(candidate, os.environ)
         e = os.environ if env is None else env
         tokens: dict[str, str] = {}
+        roles: dict[str, str] = {}
         if e.get("CLARIX_API_TOKEN"):
+            if e["CLARIX_API_TOKEN"] in tokens:
+                raise ConfigError("A token cannot be assigned to more than one user or role")
             tokens[e["CLARIX_API_TOKEN"]] = "operator"
+            roles[e["CLARIX_API_TOKEN"]] = "operator"
         for pair in filter(None, (e.get("CLARIX_OPERATOR_TOKENS") or "").split(",")):
             name, _, tok = pair.partition(":")
             if not name.strip() or len(tok.strip()) < 16:
                 raise ConfigError("CLARIX_OPERATOR_TOKENS entries must look like 'alice:<token of 16+ chars>'")
+            if tok.strip() in tokens:
+                raise ConfigError("A token cannot be assigned to more than one user or role")
             tokens[tok.strip()] = name.strip()
+            roles[tok.strip()] = "operator"
+        for role, variable in (("admin", "CLARIX_ADMIN_TOKENS"), ("viewer", "CLARIX_VIEWER_TOKENS")):
+            for pair in filter(None, (e.get(variable) or "").split(",")):
+                name, _, tok = pair.partition(":")
+                if not name.strip() or len(tok.strip()) < 16:
+                    raise ConfigError(f"{variable} entries must look like 'alice:<token of 16+ chars>'")
+                if tok.strip() in tokens:
+                    raise ConfigError("A token cannot be assigned to more than one user or role")
+                tokens[tok.strip()] = name.strip()
+                roles[tok.strip()] = role
         s = cls(
             host=e.get("CLARIX_HOST", "127.0.0.1"),
             port=int(e.get("CLARIX_PORT", "8000")),
@@ -98,6 +121,8 @@ class Settings:
             embed_backend=e.get("CLARIX_EMBED_BACKEND", "auto"),
             cors_origins=tuple(x.strip() for x in e.get("CLARIX_CORS_ORIGINS", ",".join(cls.cors_origins)).split(",") if x.strip()),
             api_tokens=tokens,
+            api_roles=roles,
+            failed_login_limit_per_min=int(e.get("CLARIX_FAILED_LOGIN_LIMIT_PER_MIN", "5")),
             approval_timeout_s=int(e.get("CLARIX_APPROVAL_TIMEOUT_S", "300")),
             airgap_enforce=_bool(e.get("CLARIX_AIRGAP_ENFORCE"), True),
             demo_endpoints=_bool(e.get("CLARIX_DEMO_ENDPOINTS"), True),
@@ -106,6 +131,8 @@ class Settings:
             rate_limit_per_min=int(e.get("CLARIX_RATE_LIMIT_PER_MIN", "60")),
             rag_min_score_neural=float(e.get("CLARIX_RAG_MIN_SCORE_NEURAL", "0.30")),
             rag_min_score_lexical=float(e.get("CLARIX_RAG_MIN_SCORE_LEXICAL", "0.10")),
+            slack_webhook_url=e.get("CLARIX_SLACK_WEBHOOK_URL", "").strip(),
+            slack_enabled=bool(e.get("CLARIX_SLACK_WEBHOOK_URL", "").strip()) and _bool(e.get("CLARIX_SLACK_ENABLED"), True),
         )
         s.validate(allow_non_loopback=_bool(e.get("CLARIX_ALLOW_NON_LOOPBACK"), False))
         return s
@@ -126,3 +153,7 @@ class Settings:
         for tok in self.api_tokens:
             if len(tok) < 16:
                 raise ConfigError("API tokens must be at least 16 characters.")
+        if self.failed_login_limit_per_min < 1:
+            raise ConfigError("CLARIX_FAILED_LOGIN_LIMIT_PER_MIN must be at least 1.")
+        if any(role not in ("admin", "operator", "viewer") for role in self.api_roles.values()):
+            raise ConfigError("Configured token roles must be admin, operator, or viewer.")

@@ -15,7 +15,7 @@ python3 -m unittest discover -s tests -t . -v
 ```
 `python3 -m clarix --server stdlib` runs the same routes on a dependency-free server (development fallback).
 
-Frontend: set `VITE_USE_MOCKS=false` and `VITE_API_URL=http://localhost:8000` in the frontend's `.env.local`.
+The plain HTML/CSS/JavaScript frontend lives in the project-level `frontend/` directory. Both the FastAPI and stdlib servers serve it from `/` on the same origin as the API; use `run-clarix.ps1` for the Windows launcher or `python -m clarix --server stdlib` for the dependency-free server.
 
 ## What enforces what (read this before trusting it)
 
@@ -45,7 +45,7 @@ Frontend: set `VITE_USE_MOCKS=false` and `VITE_API_URL=http://localhost:8000` in
 `GET /api/rag/documents` · `POST /api/rag/ingest` (multipart `file` + `classification`) · `POST /api/rag/query` ·
 `GET /api/ollama/status` · `POST /api/ollama/benchmark` · `GET /api/audit` (`/chain`, `/verify`, `/head`) · `GET /api/health`
 
-Responses are shaped to the frontend's TypeScript types. Timestamps are **UTC**.
+Responses use JSON shapes consumed by the plain frontend. Timestamps are **UTC**.
 
 ## Agent chat commands: `/rag`
 
@@ -85,6 +85,18 @@ Tool-call protocol: the model replies with one line `TOOL_CALL {"tool": "...", "
 
 ## Configuration
 
+### Optional Slack alerts
+
+Slack Incoming Webhook alerts are disabled by default. To enable them, set `CLARIX_SLACK_WEBHOOK_URL` in the backend process environment to an HTTPS Incoming Webhook URL whose host is exactly `hooks.slack.com` and whose path starts with `/services/`. The URL must not contain user information, a custom port, a query, or a fragment. Set `CLARIX_SLACK_ENABLED=false` to disable alerts even when a URL is configured. No API endpoint can change this configuration, turn alerts on, or select events. The backend never returns the URL, and it is masked from Settings representations and omitted from log and error messages.
+
+For a PowerShell session, set the value without writing it into project files (PowerShell may retain command history): `$env:CLARIX_SLACK_WEBHOOK_URL = Read-Host 'Paste Slack webhook URL'`. Then start Clarix in that same session. To keep a deployment truly air-gapped, do not set this variable and leave `CLARIX_SLACK_ENABLED` unset or `false`.
+
+The notifier uses only Python's standard library, ignores proxy environment variables, verifies TLS certificates, rejects redirects, and uses a three-second timeout. It sends generic event type, severity, approval/policy identifiers when applicable, time, and a fixed “Open the Clarix console” hint. It never sends prompt, document, tool, username, or file contents. Repeated failed logins are aggregated into a count for one minute and sent at most once per minute. Queue/rate limits also prevent repeated alerts from flooding Slack.
+
+**Air-gap trade-off:** enabling Slack alerts is an explicit opt-in exception for the notifier thread to resolve `hooks.slack.com` and connect to only the resolved addresses on TCP 443. The agent and tools remain blocked. This still means the host is not fully isolated while the feature is enabled; the air-gap posture and Overview report the exception, and notifier sends/failures are audited without the URL. The in-process socket guard is defense in depth, not a firewall. Real isolation still requires the operating-system firewall, network controls, or physical disconnection. Do not enable Slack in a deployment that must remain fully air-gapped.
+
+The admin-only endpoints are `GET /api/integrations/slack` (status only) and `POST /api/integrations/slack/test` (queues one fixed generic test alert; limited to one every 30 seconds). The Settings card is read-only apart from this test action.
+
 See `.env.example`. Dev mode (no token) is single-user and loopback-only and logs a warning. Set `CLARIX_API_TOKEN` or
 `CLARIX_OPERATOR_TOKENS=alice:<token>,bob:<token>` for anything shared: the approving operator is taken from the token, never from a header.
 
@@ -96,13 +108,29 @@ embedder and labels the document `hash-lexical-v1` (it is not semantic search).
 
 ## Tests and what they do and do not prove
 
-`python3 -m unittest discover -s tests -t .` — 136 tests: audit chain & tamper detection, injection corpus (attacks + benign controls),
+The shell tool and full, unskipped test suite require Linux or WSL because shell tests exercise Unix commands and symlink checks require symlink privileges. On Windows, symlink checks skip cleanly when creating symlinks is not permitted. Demonstrate approvals on Windows with a non-shell tool.
+
+The shell tool and the full test suite require Linux or WSL: shell tests exercise Unix commands, and symlink security checks may require symlink privileges. On Windows, symlink-dependent checks skip cleanly when creating symlinks is not permitted, and Unix-only tests are marked skipped. Demonstrate approval flows on Windows with a non-shell tool.
+
+`python -m unittest discover -s tests -t .` — tests cover the audit chain & tamper detection, injection corpus (attacks + benign controls),
 sandboxes (traversal, symlinks, SQL, shell, calculator abuse), policy/taint/approval semantics, the egress guard, RAG, the agent
 pipeline against a fake Ollama, and the full HTTP API over real sockets including auth, CORS, limits and multipart upload. A contract test
-parses the frontend's service files and fails if the backend lacks an endpoint the UI calls. Eight security properties were
+extracts API paths from `frontend/js/api.js` and `frontend/js/pages/*.js` and fails clearly if the stdlib or FastAPI route table lacks one. Eight security properties were
 mutation-tested (each deliberately broken once; the suite caught all eight).
 
 Not exercised in the build environment: the **FastAPI adapter itself** (FastAPI is not installable there; it is a thin layer over the same
 dispatcher the stdlib server tests cover, and was desk-checked against the FastAPI API), a **real Ollama** (a fake speaking the same HTTP
 shapes was used), the **firewall/systemd files**, PDF text extraction, and non-Linux hosts. Do a first-run `python3 -m clarix --check`
 and `deploy/verify_airgap.sh` on the target machine.
+
+## Phase 4a: same-origin frontend, roles, and approvals
+
+Run the project-level `run-clarix.ps1` from PowerShell to serve the plain frontend and API together at `http://127.0.0.1:8000/` using the dependency-free stdlib server. It sets the frontend directory, loopback host, port, data directory, and loopback Ollama defaults. FastAPI serves the same frontend when launched with `python -m clarix --server fastapi`.
+
+The bearer token remains in browser memory. Configure credentials outside source files with `CLARIX_ADMIN_TOKENS=name:<token>`, `CLARIX_OPERATOR_TOKENS=name:<token>`, or `CLARIX_VIEWER_TOKENS=name:<token>` (multiple comma-separated entries are supported; each token must have at least 16 characters). The legacy `CLARIX_API_TOKEN` continues to map to the operator role. The launcher creates a random admin token on first run, protects its saved copy with Windows DPAPI in the user's Local AppData, and prints the token only when it is created. Save that first-run value to sign in. Optional operator/viewer tokens can be configured in the environment before launching.
+
+`GET /api/session` returns the authenticated `{ "role", "name" }`. Viewers can use read endpoints; operators can chat, resolve approvals, ingest documents, and run permitted tools; admins can also change policies and tool permissions. The loopback-only unauthenticated development mode maps to a local admin identity and should not be exposed beyond the machine. Failed `/api/session` attempts are rate-limited by client address and written to the audit ledger without recording the submitted token.
+
+The frontend is mounted at `/` in both server adapters. Responses include a same-origin CSP, `X-Content-Type-Options`, `X-Frame-Options`, and `Referrer-Policy`; API responses are `no-store`. CORS remains restricted to the configured exact origins; do not set wildcard origins. Approval views include `policyId`, `reason`, and `requestedAt`. Resolving audit events record the authenticated name as the audit user and include the role in the event action and payload.
+
+The project launcher uses `--server stdlib`, so it does not require FastAPI or Uvicorn. To use FastAPI instead, both packages must already be installed in the Python environment; the project does not install them automatically.

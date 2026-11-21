@@ -53,6 +53,10 @@ def public_health(ctx, req):
             "airgapGuard": guard.status(), "uptimeS": int(time.time() - ctx.started)}
 
 
+def session(ctx, req):
+    return {"role": req.role, "name": req.operator}
+
+
 def overview(ctx, req):
     ctx.approvals.expire_stale()
     posture = monitor.posture(guard.status())
@@ -74,7 +78,9 @@ def overview(ctx, req):
             "toolCalls": int(ctx.metrics.get("tool.calls")), "pendingApprovals": ctx.approvals.pending_count(), "auditEvents": ctx.audit.count(),
             "outbound": posture["outbound"], "activePolicies": sum(p["enabled"] for p in pols), "totalPolicies": len(pols),
             "events": _live_events(ctx) + events, "activity": buckets, "threatCats": ctx.threats.categories(),
-            "airGap": {"status": posture["status"], "reasons": posture["reasons"]}}
+            "airGap": {"status": "NOT_ISOLATED" if ctx.slack.enabled else posture["status"],
+                       "alertExceptionActive": ctx.slack.enabled,
+                       "reasons": posture["reasons"] + (["Opt-in Slack alert exception is active; this host is not fully isolated while alerts are enabled."] if ctx.slack.enabled else [])}}
 
 
 # --------------------------------------------------------------------------- agent / security
@@ -103,6 +109,8 @@ def analyze(ctx, req):
         ctx.threats.record(category=v.category, input_text=text, reason=v.reason, risk=v.risk, status="BLOCKED", source="analyzer",
                            timeline=[{"step": "Ingress", "detail": "Submitted via analyzer", "ok": True}, {"step": "Scan", "detail": ", ".join(v.matched), "ok": False},
                                      {"step": "Policy", "detail": "Would be rejected before inference", "ok": False}])
+        if v.risk_label in ("HIGH", "CRITICAL"):
+            ctx.slack.emit("injection_blocked", v.risk_label)
     return v.to_dict()
 
 
@@ -118,7 +126,12 @@ def security_monitor(ctx, req):
 
 def airgap_get(ctx, req):
     log_rows = ctx.db.q("SELECT * FROM blocked_connections ORDER BY id DESC LIMIT 100")
-    return {"series": ctx.telemetry.egress_series(), "posture": monitor.posture(guard.status()),
+    posture = monitor.posture(guard.status())
+    posture["alertExceptionActive"] = ctx.slack.enabled
+    if ctx.slack.enabled:
+        posture["status"] = "NOT_ISOLATED"
+        posture["reasons"].append("Opt-in Slack alert exception is active; this host is not fully isolated while alerts are enabled.")
+    return {"series": ctx.telemetry.egress_series(), "posture": posture,
             "log": [{"time": clock(r["ts"]), "host": r["host"], "port": r["port"], "protocol": r["protocol"], "subsystem": r["subsystem"], "rule": r["rule"]} for r in reversed(log_rows)]}
 
 
@@ -201,14 +214,16 @@ def approvals_list(ctx, req):
 
 def approval_resolve(ctx, req):
     b = req.json()
-    return ctx.approvals.resolve(req.params["id"], _str(b, "decision", 12), req.operator, b.get("note") if isinstance(b.get("note"), str) else None)
+    return ctx.approvals.resolve(req.params["id"], _str(b, "decision", 12), req.operator,
+                                 b.get("note") if isinstance(b.get("note"), str) else None, role=req.role)
 
 
 def approval_simulate(ctx, req):
     if not ctx.settings.demo_endpoints:
         raise not_found("Demo endpoints are disabled")
     return ctx.approvals.create(action="Export audit ledger snapshot to external storage (demo request)", tool="Local Database", resource="/sandbox/db/ledger.sqlite",
-                                risk="CRITICAL", classification="RESTRICTED", requester="Agent Reasoning Core (demo)")
+                                risk="CRITICAL", classification="RESTRICTED", requester="Agent Reasoning Core (demo)", policy_id="POL-005",
+                                reason="A restricted audit export could expose protected records and needs a person to review it.")
 
 
 # --------------------------------------------------------------------------- RAG
@@ -312,7 +327,19 @@ def audit_list(ctx, req):
 def audit_verify(ctx, req):
     t = time.perf_counter()
     r = ctx.audit.verify()
+    if not r["ok"]:
+        ctx.slack.emit("audit_verification_failed", "CRITICAL")
     return {**r, "ms": int((time.perf_counter() - t) * 1000), "verifiedAt": utcstamp()}
+
+
+def slack_status(ctx, req):
+    return ctx.slack.status()
+
+
+def slack_test(ctx, req):
+    if not ctx.slack.request_test():
+        raise ApiError(429, "rate_limited", "A test message was sent recently, or the notifier is unavailable. Wait 30 seconds and try again.")
+    return {"queued": True, "message": "A generic test alert was queued."}
 
 
 def audit_head(ctx, req):

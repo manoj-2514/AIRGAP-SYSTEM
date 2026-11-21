@@ -71,15 +71,24 @@ class ToolRuntime:
         if pol.decision == "REQUIRE_APPROVAL" and not approved:
             ap = self.ctx.approvals.create(action=f"{spec.name}: {arg[:160] or '(no argument)'}", tool=spec.name, resource=arg or "-", risk=risk,
                                            classification=cls, requester=f"Agent Reasoning Core ({actor})",
-                                           pending={"kind": "tool", "tool": tool_id, "input": arg, "actor": actor, "taint_class": taint.classification})
+                                           pending={"kind": "tool", "tool": tool_id, "input": arg, "actor": actor, "taint_class": taint.classification},
+                                           policy_id=pol.primary, reason="; ".join(pol.reasons))
             return ToolResult(False, f"Suspended: operator approval {ap['id']} required ({pol.reasons[0].split(': ', 1)[-1]})", "REQUIRE_APPROVAL",
                               ap["id"], pol.matched, 0, risk, cls)
 
         try:
             out = self._execute(spec, arg, taint, actor)
         except sandbox.ToolError as e:
-            self._audit(actor, spec, f"Rejected {label}: {e}", "BLOCK", risk, cls, f"tool:{label}:rejected")
-            return ToolResult(False, f"Rejected: {e}", "BLOCK", None, pol.matched, 0, risk, cls)
+            error = str(e)
+        except (FileNotFoundError, NotImplementedError) as e:
+            error = f"Tool is not available on this system: {e}".rstrip()
+        except OSError as e:
+            error = f"Tool could not run on this system: {e.strerror or type(e).__name__}"
+        else:
+            error = None
+        if error is not None:
+            self._audit(actor, spec, f"Execution failed for {label}: {error}", "BLOCK", risk, cls, f"tool:{label}:execution-failed")
+            return ToolResult(False, f"Execution failed: {error}", "BLOCK", None, pol.matched, 0, risk, cls)
         ms = max(1, int((time.perf_counter() - start) * 1000))
         self.ctx.tools.record_run(tool_id)
         self.ctx.metrics.inc("tool.calls")

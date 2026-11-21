@@ -27,7 +27,7 @@ def make_pdf(pages: list[str]) -> bytes:
     return buf.getvalue()
 
 
-ARCH_P1 = "The Clarix architecture has a React frontend that talks to a FastAPI backend.\nThe frontend renders the dashboard modules and the agent chat."
+ARCH_P1 = "The Clarix browser frontend uses HTML, CSS, and JavaScript and talks to the Python backend.\nThe frontend renders the dashboard modules and the agent chat."
 ARCH_P2 = "The FastAPI backend enforces policies before any tool runs.\nThe backend also keeps a tamper-evident audit ledger and talks to Ollama on loopback."
 
 

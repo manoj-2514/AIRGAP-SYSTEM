@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from .core import Dispatcher, Request
 from .routes import ROUTES
 from .stdlib_server import build_request
+from .static_files import SECURITY_HEADERS, frontend_root
 
 
 def create_fastapi_app(ctx):
@@ -33,6 +34,15 @@ def create_fastapi_app(ctx):
     app.add_middleware(CORSMiddleware, allow_origins=list(ctx.settings.cors_origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                        allow_headers=["Authorization", "Content-Type"], allow_credentials=False, max_age=600)
 
+    @app.middleware("http")
+    async def add_security_headers(request, call_next):
+        response = await call_next(request)
+        for key, value in SECURITY_HEADERS.items():
+            response.headers[key] = value
+        if request.url.path.startswith("/api/") or request.url.path == "/health":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     def make_endpoint():
         async def endpoint(request: FRequest):
             ct = request.headers.get("content-type", "")
@@ -57,4 +67,6 @@ def create_fastapi_app(ctx):
 
     for r in ROUTES:
         app.add_api_route(r.path, make_endpoint(), methods=[r.method], summary=r.summary, tags=[r.tag], response_model=None)
+    from starlette.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=str(frontend_root()), html=True), name="frontend")
     return app

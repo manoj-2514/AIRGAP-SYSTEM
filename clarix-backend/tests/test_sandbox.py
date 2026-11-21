@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,17 +25,26 @@ class FileTests(unittest.TestCase):
         self.ws = self.root / "ws"; self.ws.mkdir()
         (self.ws / "a.txt").write_text("hello world")
         (self.root / "secret.txt").write_text("TOP SECRET")
-        os.symlink(self.root / "secret.txt", self.ws / "escape")
-        os.symlink("/etc", self.ws / "etc")
+        self.symlinks_supported = True
+        try:
+            os.symlink(self.root / "secret.txt", self.ws / "escape")
+            os.symlink("/etc", self.ws / "etc")
+        except (OSError, NotImplementedError):
+            self.symlinks_supported = False
 
     def test_reads_inside(self):
         self.assertEqual(sb.read_file(self.ws, "a.txt"), "hello world")
         self.assertEqual(sb.read_file(self.ws, str(self.ws / "a.txt")), "hello world")
 
     def test_blocks_traversal_absolute_symlinks_and_nul(self):
-        for p in ["../secret.txt", "../../etc/passwd", "/etc/passwd", "escape", "etc/passwd", "a.txt/../../secret.txt", "a\x00.txt", ""]:
+        paths = ["../secret.txt", "../../etc/passwd", "/etc/passwd", "a.txt/../../secret.txt", "a\x00.txt", ""]
+        if self.symlinks_supported:
+            paths.extend(["escape", "etc/passwd"])
+        for p in paths:
             with self.assertRaises(sb.ToolError, msg=p):
                 sb.read_file(self.ws, p)
+        if not self.symlinks_supported:
+            self.skipTest("symlink containment checks require symlink privileges")
 
     def test_binary_and_size_limits(self):
         (self.ws / "b.bin").write_bytes(b"\x00\x01\x02" * 10)
@@ -45,6 +55,7 @@ class FileTests(unittest.TestCase):
             sb.read_file(self.ws, "big.txt")
 
 
+@unittest.skipIf(sys.platform == "win32", "requires Linux or WSL: Unix shell commands")
 class ShellTests(unittest.TestCase):
     def setUp(self):
         self.ws = Path(tempfile.mkdtemp())

@@ -30,6 +30,7 @@ class Request:
     form: dict = field(default_factory=dict)
     files: dict = field(default_factory=dict)     # field -> (filename, bytes)
     operator: str = "dev-operator"
+    role: str = "admin"
 
     def json(self) -> dict:
         try:
@@ -50,6 +51,7 @@ class Route:
     tag: str
     public: bool = False
     rate: str | None = None
+    roles: tuple[str, ...] = ("admin", "operator", "viewer")
     regex: re.Pattern = field(init=False)
 
     def __post_init__(self):
@@ -92,6 +94,25 @@ class RateLimiter:
             return True
 
 
+class FailedLoginLimiter:
+    def __init__(self, per_min: int):
+        self.per_min, self.hits, self.lock = per_min, defaultdict(deque), threading.Lock()
+
+    def _queue(self, key: str):
+        now = time.monotonic(); q = self.hits[key]
+        while q and now - q[0] > 60:
+            q.popleft()
+        return q
+
+    def limited(self, key: str) -> bool:
+        with self.lock:
+            return len(self._queue(key)) >= self.per_min
+
+    def failed(self, key: str) -> None:
+        with self.lock:
+            self._queue(key).append(time.monotonic())
+
+
 def _resolve(routes: list[Route], method: str, path: str) -> tuple[Route, dict]:
     allowed = []
     for r in routes:
@@ -108,6 +129,7 @@ def _resolve(routes: list[Route], method: str, path: str) -> tuple[Route, dict]:
 def authenticate(ctx, req: Request, route: Route) -> str:
     tokens = ctx.settings.api_tokens
     if not tokens or route.public:
+        req.role = "admin" if not tokens else "viewer"
         return req.operator if not tokens else "anonymous"
     h = req.headers.get("authorization", "")
     given = h[7:].strip() if h.lower().startswith("bearer ") else ""
@@ -117,6 +139,9 @@ def authenticate(ctx, req: Request, route: Route) -> str:
             found = who
     if not found:
         raise ApiError(401, "unauthorized", "A valid bearer token is required")
+    req.role = getattr(ctx.settings, "api_roles", {}).get(given, "operator")
+    if req.role not in route.roles:
+        raise ApiError(403, "forbidden", "Your account does not have permission to use this endpoint")
     return found
 
 
@@ -124,12 +149,24 @@ class Dispatcher:
     def __init__(self, ctx, routes: list[Route]):
         self.ctx, self.routes = ctx, routes
         self.limiter = RateLimiter(ctx.settings.rate_limit_per_min)
+        self.failed_login_limiter = FailedLoginLimiter(ctx.settings.failed_login_limit_per_min)
 
     def __call__(self, req: Request) -> tuple[int, Any, dict]:
         try:
             route, params = _resolve(self.routes, req.method, req.path)
             req.params = params
-            req.operator = authenticate(self.ctx, req, route)
+            login_key = f"login:{req.client}"
+            if route.path == "/api/session" and self.failed_login_limiter.limited(login_key):
+                raise ApiError(429, "rate_limited", "Too many sign-in attempts. Wait a minute and try again.")
+            try:
+                req.operator = authenticate(self.ctx, req, route)
+            except ApiError as e:
+                if route.path == "/api/session" and e.status == 401:
+                    self.failed_login_limiter.failed(login_key)
+                    self.ctx.audit.append(user="anonymous", action="Failed login attempt", component="Authentication", risk="HIGH",
+                                          decision="BLOCK", classification="INTERNAL", payload="auth:failed")
+                    self.ctx.slack.record_failed_login()
+                raise
             if route.rate and not self.limiter.allow(f"{route.rate}:{req.client}:{req.operator}"):
                 raise ApiError(429, "rate_limited", "Too many requests. Slow down.")
             out = route.handler(self.ctx, req)

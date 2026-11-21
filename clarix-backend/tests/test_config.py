@@ -23,6 +23,29 @@ class DotEnv(unittest.TestCase):
         self.assertEqual(env, {"CLARIX_PORT": "9000", "CLARIX_X": "2"})
         self.assertEqual(load_dotenv(Path("/nonexistent/.env"), {}), [])
 
+    def test_tokens_are_loaded_with_explicit_roles(self):
+        env = {
+            "CLARIX_ADMIN_TOKENS": "Ada:" + "a" * 24,
+            "CLARIX_OPERATOR_TOKENS": "Omar:" + "o" * 24,
+            "CLARIX_VIEWER_TOKENS": "Vera:" + "v" * 24,
+        }
+        settings = Settings.from_env(env)
+        self.assertEqual(settings.api_tokens, {"a" * 24: "Ada", "o" * 24: "Omar", "v" * 24: "Vera"})
+        self.assertEqual(settings.api_roles, {"a" * 24: "admin", "o" * 24: "operator", "v" * 24: "viewer"})
+
+    def test_legacy_single_token_remains_an_operator(self):
+        settings = Settings.from_env({"CLARIX_API_TOKEN": "t" * 24})
+        self.assertEqual(settings.api_tokens, {"t" * 24: "operator"})
+        self.assertEqual(settings.api_roles, {"t" * 24: "operator"})
+
+    def test_duplicate_or_short_role_tokens_are_rejected(self):
+        with self.assertRaises(ConfigError):
+            Settings.from_env({"CLARIX_ADMIN_TOKENS": "Ada:" + "a" * 24, "CLARIX_VIEWER_TOKENS": "Vera:" + "a" * 24})
+        with self.assertRaises(ConfigError):
+            Settings.from_env({"CLARIX_VIEWER_TOKENS": "Vera:short"})
+        with self.assertRaises(ConfigError):
+            Settings.from_env({"CLARIX_FAILED_LOGIN_LIMIT_PER_MIN": "0"})
+
     def test_from_env_reads_dotenv_in_cwd_and_still_validates(self):
         d = Path(tempfile.mkdtemp()); (d / ".env").write_text("CLARIX_DEFAULT_MODEL=qwen3:4b\nCLARIX_PORT=8111\n")
         old = os.getcwd(); saved = {k: os.environ.pop(k) for k in ("CLARIX_DEFAULT_MODEL", "CLARIX_PORT") if k in os.environ}

@@ -163,5 +163,12 @@ def run_command(workspace: Path, command_line: str) -> str:
         return "\n".join(sorted(x.name + ("/" if x.is_dir() else "") for x in target.iterdir())[:200]) or "(empty)"
     if cmd not in ALLOWED_COMMANDS or any(a not in ALLOWED_COMMANDS[cmd] for a in args):
         raise ToolError(f"Command not in the inspection allowlist: {', '.join(sorted(ALLOWED_COMMANDS)) + ', ls'}")
-    r = subprocess.run([cmd, *args], capture_output=True, text=True, timeout=5, shell=False, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, cwd=str(workspace.resolve()))
+    if platform.system().lower() == "windows":
+        raise ToolError("This tool needs Linux or WSL and is not available on this system")
+    try:
+        r = subprocess.run([cmd, *args], capture_output=True, text=True, timeout=5, shell=False, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, cwd=str(workspace.resolve()))
+    except FileNotFoundError:
+        raise ToolError(f"Required command '{cmd}' is not available on this system") from None
+    except NotImplementedError:
+        raise ToolError("This tool is not supported on this system") from None
     return (r.stdout or r.stderr).strip()[:MAX_RETURN_CHARS] or "(no output)"

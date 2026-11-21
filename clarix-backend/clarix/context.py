@@ -18,6 +18,7 @@ from .rag.gate import RagGate
 from .rag.store import RagStore
 from .security.policy import PolicyEngine
 from .security.threats import ThreatStore
+from .slack import SlackNotifier
 from .telemetry import Telemetry
 from .tools.registry import ToolRegistry
 from .tools.runtime import ToolRuntime
@@ -47,6 +48,8 @@ class Context:
         self.agent = Agent(self)
         self.rag_commands = RagCommands(self)
         self.telemetry = Telemetry(self)
+        self.slack = SlackNotifier(self, settings.slack_webhook_url, settings.slack_enabled)
+        self.approvals.on_create = self.slack.emit
         self.started = time.time()
         guard.set_sink(self._on_blocked)
         if install_guard:
@@ -61,10 +64,14 @@ class Context:
                   (rec["ts"], rec["host"], rec["port"], rec["protocol"], rec["subsystem"], rec["rule"]))
         self.audit.append(user="system", action=f"Blocked outbound {rec['protocol']} to {rec['host']}:{rec['port']}", component="Air-Gap Monitor",
                           risk="HIGH", decision="BLOCK", classification="INTERNAL", payload=f"airgap:{rec['subsystem']}:{rec['host']}:{rec['port']}")
+        # The notifier's own blocked attempt is an outcome, never a new alert trigger.
+        if rec.get("subsystem") != "Slack Notifier":
+            self.slack.emit("airgap_blocked", ids={})
 
     def start(self) -> None:
         self.telemetry.start()
 
     def close(self) -> None:
         self.telemetry.stop()
+        self.slack.close()
         guard.set_sink(None)
