@@ -1,87 +1,61 @@
-# Clarix AI — Air-Gapped Secure AI Agent (frontend)
+# Clarix AI, Air-Gapped Secure AI Agent (BCS506 mini project, BMSIT&M)
 
-React 18 + TypeScript + Vite + React Router + Lucide + Recharts. Styling: global design tokens + CSS Modules.
-The landing page from your original HTML lives at `/`; the 17-module console lives under `/overview` … `/settings`.
+## What it is
 
-## Run
+Clarix is a local AI assistant with a security layer around requests and tool use. It is designed to keep model inference and document search on the local machine. The backend checks requests against security rules and can pause risky actions for a person to review. It also keeps a hash-chained record of system events in SQLite.
 
-```bash
-npm install
-npm run dev        # http://127.0.0.1:5173
-npm run build      # tsc -b && vite build
-npm run preview
+## Architecture
+
+Browser (plain HTML/CSS/JavaScript) → FastAPI or stdlib server → security harness (injection scan, taint labels, policy engine POL-001 to POL-005, tool allowlist, human approval, hash-chained audit log in SQLite) → local Ollama, local RAG, and sandboxed tools.
+
+## Quick start on Windows
+
+Open PowerShell in the project folder and run:
+
+```powershell
+Set-Location -LiteralPath '.\clarix-backend'
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Set-Location ..
+.\run-clarix.ps1
 ```
 
-Fonts are self-hosted via `@fontsource` (no Google Fonts request), which an air-gapped host requires.
+Open [http://127.0.0.1:8000/login.html](http://127.0.0.1:8000/login.html). On first launch, the launcher generates the admin token and shows it once. Its protected copy is stored at `.clarix-secrets\admin-token.dpapi` using Windows DPAPI. Use `.\run-clarix.ps1 -NewToken` to rotate it.
 
-## Important: this is a UI, not a security boundary
+## Optional Slack alerts
 
-Air-gap, policy, taint, approval and audit **enforcement must live in the FastAPI backend and the OS**
-(firewall / iptables / pf, chroot, loopback-only Ollama). Everything the UI shows is mock data until the
-backend exists, and is labelled as such ("SIMULATED DATA" chip, "sample data" pills, notices on the Air-Gap,
-RAG and Prompt-Injection pages). The prompt-injection analyzer is a tiny keyword heuristic for demo purposes only.
+Slack alerts are off by default. To enable them, configure `CLARIX_SLACK_WEBHOOK_URL` in the environment and set `CLARIX_SLACK_ENABLED` to `true`. Messages use generic event details and identifiers only; they do not include prompts, documents, tool input or output, or user names. Enabling alerts creates an explicit outbound network exception for the notifier, so this mode is not fully air-gapped.
 
-What is genuinely real in the browser: SHA-256 hashing and chain verification (Web Crypto, over the demo ledger),
-the safe calculator parser (no `eval`), JSON/CSV export, and the Settings "Test connection" probes.
+## Tests
 
-## Structure
+Activate the backend virtual environment, then run:
 
-```
-src/
-  components/ layout/ navigation/ common/ dashboard/
-  pages/        one file per module (17) + NotFound
-  landing/      original landing page, ported to TSX
-  hooks/        useHoverDrawer (drawer state machine), useAsync, useInterval, useLocalStorage
-  services/     API layer (+ mock/db.ts). One file per backend domain
-  state/        ConsoleContext (settings, badge counts, toasts, heartbeat)
-  types/ utils/ styles/
+```powershell
+Set-Location -LiteralPath '.\clarix-backend'
+.\.venv\Scripts\Activate.ps1
+python -m unittest discover -s tests -t .
 ```
 
-## Clarix logo drawer (`hooks/useHoverDrawer.ts`)
+## Project folders
 
-Hover opens · cursor may cross from logo to drawer (280 ms grace) · leaving both closes · click pins · click again
-unpins/closes · close button · outside pointer-down · Escape (returns focus to logo) · touch tap toggles ·
-keyboard Enter/Tab works · page scroll locks only while pinned.
-
-## Connecting the backend
-
-1. Copy `.env.example` to `.env.local`, set `VITE_USE_MOCKS=false` and `VITE_API_URL`.
-2. Each service in `src/services/*.ts` already contains the call to make, marked `BACKEND:`:
-
-| UI | Endpoint expected |
+| Folder | Purpose |
 |---|---|
-| Overview | `GET /api/overview` |
-| Agent chat | `POST /api/agent/chat` |
-| Security monitor / threats / analyze | `GET /api/security/monitor`, `GET /api/security/threats`, `POST /api/security/analyze` |
-| Air-gap | `GET /api/airgap`, `POST /api/airgap/probe` |
-| Policies | `GET /api/policies`, `PATCH /api/policies/{id}` |
-| Tools | `GET /api/tools`, `PUT /api/tools/{id}/permission`, `POST /api/tools/{id}/execute` |
-| Approvals | `GET /api/approvals`, `POST /api/approvals/{id}/resolve` |
-| RAG | `GET /api/rag/documents`, `POST /api/rag/ingest`, `POST /api/rag/query` |
-| Ollama | `GET /api/ollama/status`, `POST /api/ollama/benchmark` |
-| Audit / integrity | `GET /api/audit`, `GET /api/audit/chain` |
-| Health | `GET /api/health` |
-| Settings test | `GET /health` |
+| `frontend/` | Plain HTML, CSS, and JavaScript interface served by the backend. |
+| `clarix-backend/` | Python API, security harness, local data, model integration, and tests. |
+| `requirements/` | Project requirements, user stories, and scope materials. |
+| `planning/` | Planning process, schedule, work breakdown, and risk materials. |
+| `diagrams/` | System flow, architecture, and data reference diagrams. |
+| `report/` | SEPM report and ethics table. |
+| `presentation/` | Final presentation slides. |
 
-The browser should talk only to FastAPI; FastAPI talks to Ollama on `127.0.0.1:11434`.
-Add CORS for the dev origin on the backend.
+## Team
 
-## Live mode (with the Clarix backend)
+- Member 1: &lt;name&gt; (&lt;modules&gt;)
+- Member 2: &lt;name&gt; (&lt;modules&gt;)
+- Member 3: &lt;name&gt; (&lt;modules&gt;)
+- Member 4: &lt;name&gt; (&lt;modules&gt;)
 
-```bash
-# backend (see ../clarix-backend/README.md)
-python3 -m clarix
-# frontend .env.local
-VITE_USE_MOCKS=false
-VITE_API_URL=http://127.0.0.1:8000
-# VITE_API_TOKEN=...   only if the backend has CLARIX_API_TOKEN set
-```
-In live mode the console shows real data: observed host air-gap posture (Overview and Air-Gap pages show "NOT ISOLATED" if the host can reach
-other networks), measured telemetry (`n/a` where a value cannot be measured), real file upload to RAG, server-side policy/permission changes,
-and a SHA-256 chain the backend produced that your browser re-verifies with Web Crypto.
+## Acknowledgements
 
-## Document commands in the agent chat
-
-In **AI Agent**, type `/` for a menu: `/rag list`, `/rag search <query>`, `/rag ask <question>`, `/rag sources`. Answers show `[n]` citation chips and a sources
-panel (document, page or section, classification, score, passage). In live mode the backend does the work with all security controls; in mock mode the same
-commands are simulated over sample documents and clearly labelled as simulated. See `clarix-backend/README.md` for details.
+Initial codebase based on maxi0xroot/Clarix-AI.
