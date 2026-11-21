@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <title>Sign in — Clarix AI</title>
+  <link rel="stylesheet" href="css/tokens.css"><link rel="stylesheet" href="css/base.css"><link rel="stylesheet" href="css/components.css"><link rel="stylesheet" href="css/pages.css">
+  <script type="module" src="js/auth.js"></script>
+</head>
+<body class="login-page"><div class="ambient ambient-one" aria-hidden="true"></div><div class="ambient ambient-two" aria-hidden="true"></div>
+  <main class="login-wrap">
+    <a class="brand login-brand" href="index.html"><span class="brand-mark">C</span><span>clarix<span class="brand-ai">.ai</span></span></a>
+    <section class="card login-card">
+      <p class="eyebrow">OPERATOR ACCESS</p><h1>Welcome back</h1><p class="muted">Enter your backend access token, or open the sample console.</p>
+      <form id="login-form" novalidate>
+        <label for="token">Backend token <span class="label-note">(leave blank for an unauthenticated local backend)</span></label>
+        <input id="token" name="token" type="password" autocomplete="off" placeholder="Paste token here" aria-describedby="login-error" spellcheck="false">
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button class="button button-primary button-full" type="submit">Sign in</button>
+      </form>
+      <div class="login-divider"><span>OR</span></div>
+      <button id="demo-button" class="button button-secondary button-full" type="button">Use demo mode</button>
+      <p class="security-note"><span aria-hidden="true">●</span> The token stays in this tab’s memory and is cleared when you close it.</p>
+    </section>
+    <a class="back-link" href="index.html">← Back to Clarix home</a>
+  </main>
+</body></html>

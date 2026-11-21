@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta name="theme-color" content="#eef3ff"><title>Console — Clarix AI</title>
+  <link rel="stylesheet" href="css/tokens.css"><link rel="stylesheet" href="css/base.css"><link rel="stylesheet" href="css/components.css"><link rel="stylesheet" href="css/pages.css">
+  <script type="module" src="./js/router.js"></script>
+</head>
+<body class="console-body">
+  <div class="ambient ambient-one" aria-hidden="true"></div><div class="ambient ambient-two" aria-hidden="true"></div>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand side-brand" href="index.html"><span class="brand-mark">C</span><span>clarix<span class="brand-ai">.ai</span></span></a>
+      <p class="nav-label">YOUR WORKSPACE</p>
+      <nav class="main-nav" aria-label="Main navigation">
+        <a class="nav-link" href="#/overview" data-route="overview"><span class="nav-icon">◫</span>Overview</a>
+        <p class="nav-label nav-label-spaced">ASSISTANT</p>
+        <a class="nav-link" href="#/chat" data-route="chat"><span class="nav-icon">✳</span>AI Chat</a>
+        <a class="nav-link" href="#/approvals" data-route="approvals"><span class="nav-icon">✓</span>Approvals</a>
+        <a class="nav-link" href="#/activity" data-route="activity"><span class="nav-icon">◷</span>Activity</a>
+        <a class="nav-link" href="#/documents" data-route="documents"><span class="nav-icon">▤</span>Documents</a>
+        <a class="nav-link" href="#/policies" data-route="policies"><span class="nav-icon">⬡</span>Rules</a>
+        <details class="nav-group"><summary>Security</summary>
+          <a class="nav-link" href="#/security-monitor" data-route="security-monitor">Security Monitor</a>
+          <a class="nav-link" href="#/prompt-injection" data-route="prompt-injection">Prompt Injection <span class="help-tip" title="Suspicious text that tries to override an AI's instructions">?</span></a>
+          <a class="nav-link" href="#/taint" data-route="taint">Data Taint <span class="help-tip" title="A label that follows information based on its source and sensitivity">?</span></a>
+          <a class="nav-link" href="#/air-gap" data-route="air-gap">Air-Gap</a>
+        </details>
+        <details class="nav-group"><summary>System</summary>
+          <a class="nav-link" href="#/tool-permissions" data-route="tool-permissions" data-min-role="admin">Tool Permissions</a>
+          <a class="nav-link" href="#/local-tools" data-route="local-tools" data-min-role="operator">Local Tools</a>
+          <a class="nav-link" href="#/model" data-route="model">AI Model</a>
+          <a class="nav-link" href="#/health" data-route="health">Health</a>
+          <a class="nav-link" href="#/settings" data-route="settings">Settings</a>
+          <a class="nav-link" href="#/architecture" data-route="architecture">Architecture</a>
+        </details>
+      </nav>
+      <div class="sidebar-bottom">
+        <p class="nav-label">SYSTEM</p>
+        <a class="nav-link nav-coming" href="#/settings" data-route="settings"><span class="nav-icon">⚙</span>Settings<span class="soon">SOON</span></a>
+        <a class="nav-link nav-coming" href="#/health" data-route="health"><span class="nav-icon">♡</span>Health<span class="soon">SOON</span></a>
+        <div class="operator-card"><span class="operator-avatar">O</span><span><b id="operator-name">Operator</b><small id="mode-label">Demo workspace</small></span><button id="logout-button" class="icon-button" type="button" aria-label="Sign out" title="Sign out">↗</button></div>
+      </div>
+    </aside>
+    <main class="main-area">
+      <header class="topbar"><button id="menu-button" class="icon-button mobile-menu" type="button" aria-label="Open menu">☰</button><div><span class="topbar-kicker">CLARIX AI <span aria-hidden="true">/</span></span><span id="breadcrumb" class="topbar-current">Overview</span></div><div class="topbar-right"><span class="badge badge-soft"><span class="status-dot safe-dot"></span>Local console</span><span id="mode-badge" class="badge badge-demo" hidden>SIMULATED DATA</span></div></header>
+      <div id="demo-banner" class="demo-banner" role="status" hidden><span><b>Simulated data</b> — these examples are for demonstration and do not describe live system activity.</span><button id="dismiss-demo" class="icon-button" type="button" aria-label="Dismiss simulated data notice">×</button></div>
+      <section id="page" class="page-container" tabindex="-1" aria-live="polite"></section>
+    </main>
+  </div>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+</body></html>

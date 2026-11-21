@@ -1,0 +1,6 @@
+import { getHealth } from '../api.js';
+import { el } from '../ui.js';
+import { lineChart } from '../charts.js';
+import { text, shell, card, state, safeError, badge } from './phase3-shared.js';
+
+export async function renderHealth(host){const root=shell('Health','A plain-language view of backend services and recent resource measurements.');host.append(root);const area=el('div','tool-grid');root.append(area);state(area,'Loading service status…');try{const d=await getHealth();area.replaceChildren();(d.services||[]).forEach(s=>{const status=['ACTIVE','ONLINE','SANDBOXED','WORKING'].includes(String(s.status).toUpperCase())?'Working':['OFFLINE','DOWN'].includes(String(s.status).toUpperCase())?'Down':'Needs attention';const c=el('article','tool-card');c.append(badge(status,status==='Down'?'badge-danger':''),el('h2','',text(s.name)),el('p','muted',text(s.subtitle)),el('p','',`Memory: ${text(s.memLabel)} · Latency: ${text(s.latency)} · Requests: ${text(s.requests)}`));area.append(c);});if(!d.services?.length)state(area,'No service status is available.');const chart=card('Recent resource history');if(d.series?.length)chart.append(lineChart('CPU use', 'CPU usage over time', d.series.map(x=>text(x.t)), [{name:'CPU',values:d.series.map(x=>Number(x.cpu)||0),className:'chart-allowed'}]));root.append(chart);}catch(e){safeError(area,e);}}
