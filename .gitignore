@@ -3,6 +3,7 @@ node_modules/
 .venv/
 venv/
 __pycache__/
+.clarix-secrets/
 
 # Environment variables
 .env
@@ -23,3 +24,21 @@ out/
 
 # Tauri
 src-tauri/target/
+
+# Secrets and local data
+.clarix-secrets/
+*.dpapi
+.env
+.env.*
+!.env.example
+clarix-backend/data/
+
+# Python and tooling
+.venv/
+venv/
+__pycache__/
+*.pyc
+node_modules/
+*.log
+Thumbs.db
+.DS_Store
