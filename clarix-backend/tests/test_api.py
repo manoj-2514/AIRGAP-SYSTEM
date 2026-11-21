@@ -1,4 +1,5 @@
 import json
+import ipaddress
 import re
 import sys
 import threading
@@ -6,8 +7,10 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 from clarix.web.routes import ROUTES
+from clarix.web.core import Dispatcher, Request
 from clarix.web.stdlib_server import make_server
 from tests.helpers import Env
 
@@ -333,17 +336,55 @@ class RoleMode(ApiBase):
         self.assertEqual(status, 403)
 
 
-class FailedLogin(ApiBase):
+class FailedLogin(Env):
     tokens = {"s" * 24: "Admin"}
     roles = {"s" * 24: "admin"}
 
     def test_failed_session_logins_are_rate_limited_and_audited_without_token(self):
         bad_token = "wrong-secret-token-value"
-        statuses = [self.call("GET", "/api/session", headers={"Authorization": f"Bearer {bad_token}"})[0] for _ in range(6)]
+        dispatch = Dispatcher(self.ctx, ROUTES)
+        def call(token):
+            return dispatch(Request("GET", "/api/session", headers={"authorization": f"Bearer {token}"}, client="test-client"))
+        statuses = [call(bad_token)[0] for _ in range(6)]
         self.assertEqual(statuses, [401, 401, 401, 401, 401, 429])
         events = [e for e in self.ctx.audit.list() if e["component"] == "Authentication"]
-        self.assertEqual(len(events), 5)
+        self.assertEqual(len(events), 6)  # five failures plus the audited lockout refusal
         self.assertNotIn(bad_token, json.dumps(events))
+
+
+class FailedLoginOverHttp(ApiBase):
+    tokens = {"a" * 24: "Admin"}
+    roles = {"a" * 24: "admin"}
+
+    def test_lockout_applies_over_real_http_and_uses_loopback_client_address(self):
+        from clarix.web.core import FailedLoginLimiter
+
+        bad_token = "wrong-secret-token-value"
+        lockout_addresses = []
+        original_limited = FailedLoginLimiter.limited
+
+        def record_lockout_address(limiter, key):
+            limited = original_limited(limiter, key)
+            if limited:
+                lockout_addresses.append(key.removeprefix("login:"))
+            return limited
+
+        with patch.object(FailedLoginLimiter, "limited", record_lockout_address):
+            wrong_statuses = [
+                self.call("GET", "/api/session", headers={"Authorization": f"Bearer {bad_token}"})[0]
+                for _ in range(5)
+            ]
+            sixth_status = self.call("GET", "/api/session", headers={"Authorization": f"Bearer {bad_token}"})[0]
+            correct_status = self.call("GET", "/api/session", headers={"Authorization": f"Bearer {'a' * 24}"})[0]
+
+        self.assertEqual(wrong_statuses, [401] * 5)
+        self.assertEqual(sixth_status, 429)
+        self.assertEqual(correct_status, 429)
+        self.assertTrue(lockout_addresses, "The lockout check did not record a client address")
+        for address in lockout_addresses:
+            self.assertTrue(address, "The lockout client address must not be empty")
+            self.assertTrue(ipaddress.ip_address(address).is_loopback, address)
+        self.assertNotIn(bad_token, json.dumps(self.ctx.audit.list()))
 
 
 class RateLimit(ApiBase):

@@ -1,0 +1,3 @@
+Fictional internal policy note
+
+Northstar Paperworks staff should review customer requests in the shared support queue before changing an order. Refunds above 250 fictional dollars require a second staff review. Do not send customer records to external services.

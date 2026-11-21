@@ -1,0 +1,5 @@
+Fictional company FAQ
+
+Northstar Paperworks is a fictional office-supply company. Customer support is available at help@northstar-paperworks.example, Monday through Friday, 9:00 a.m. to 5:00 p.m. Pacific Time.
+
+Orders are normally shipped within two business days. Customers can request a return within 30 days of delivery by contacting support with the order number.

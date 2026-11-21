@@ -35,7 +35,7 @@ if ($LASTEXITCODE -ne 0) {
 $env:CLARIX_HOST = '127.0.0.1'
 $env:CLARIX_PORT = '8000'
 $env:CLARIX_FRONTEND_DIR = $frontendRoot
-$env:CLARIX_DATA_DIR = Join-Path $env:LOCALAPPDATA 'ClarixAI\data'
+if (-not $env:CLARIX_DATA_DIR) { $env:CLARIX_DATA_DIR = Join-Path $env:LOCALAPPDATA 'ClarixAI\data' }
 if (-not $env:CLARIX_OLLAMA_URL) { $env:CLARIX_OLLAMA_URL = 'http://127.0.0.1:11434' }
 if (-not $env:CLARIX_DEFAULT_MODEL) { $env:CLARIX_DEFAULT_MODEL = 'llama3' }
 if (-not $env:CLARIX_EMBED_MODEL) { $env:CLARIX_EMBED_MODEL = 'nomic-embed-text' }

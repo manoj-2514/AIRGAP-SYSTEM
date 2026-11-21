@@ -95,22 +95,36 @@ class RateLimiter:
 
 
 class FailedLoginLimiter:
-    def __init__(self, per_min: int):
-        self.per_min, self.hits, self.lock = per_min, defaultdict(deque), threading.Lock()
+    def __init__(self, max_failures: int, window_s: float = 600, lockout_s: float = 300, clock: Callable[[], float] | None = None):
+        self.max_failures = max_failures
+        self.window_s, self.lockout_s = window_s, lockout_s
+        self.clock = clock or time.monotonic
+        self.hits, self.lockouts, self.lock = defaultdict(deque), {}, threading.Lock()
 
-    def _queue(self, key: str):
-        now = time.monotonic(); q = self.hits[key]
-        while q and now - q[0] > 60:
+    def _queue(self, key: str, now: float):
+        q = self.hits[key]
+        while q and now - q[0] >= self.window_s:
             q.popleft()
         return q
 
     def limited(self, key: str) -> bool:
         with self.lock:
-            return len(self._queue(key)) >= self.per_min
+            now = self.clock()
+            until = self.lockouts.get(key, 0)
+            if until > now:
+                return True
+            if until:
+                self.lockouts.pop(key, None)
+            self._queue(key, now)
+            return False
 
     def failed(self, key: str) -> None:
         with self.lock:
-            self._queue(key).append(time.monotonic())
+            now = self.clock()
+            q = self._queue(key, now)
+            q.append(now)
+            if len(q) >= self.max_failures:
+                self.lockouts[key] = now + self.lockout_s
 
 
 def _resolve(routes: list[Route], method: str, path: str) -> tuple[Route, dict]:
@@ -146,10 +160,10 @@ def authenticate(ctx, req: Request, route: Route) -> str:
 
 
 class Dispatcher:
-    def __init__(self, ctx, routes: list[Route]):
+    def __init__(self, ctx, routes: list[Route], clock: Callable[[], float] | None = None):
         self.ctx, self.routes = ctx, routes
         self.limiter = RateLimiter(ctx.settings.rate_limit_per_min)
-        self.failed_login_limiter = FailedLoginLimiter(ctx.settings.failed_login_limit_per_min)
+        self.failed_login_limiter = FailedLoginLimiter(ctx.settings.failed_login_limit_per_min, clock=clock)
 
     def __call__(self, req: Request) -> tuple[int, Any, dict]:
         try:
@@ -157,7 +171,10 @@ class Dispatcher:
             req.params = params
             login_key = f"login:{req.client}"
             if route.path == "/api/session" and self.failed_login_limiter.limited(login_key):
-                raise ApiError(429, "rate_limited", "Too many sign-in attempts. Wait a minute and try again.")
+                self.ctx.audit.append(user="anonymous", action="Login refused during temporary lockout", component="Authentication", risk="HIGH",
+                                      decision="BLOCK", classification="INTERNAL", payload="auth:locked_out")
+                self.ctx.slack.record_failed_login()
+                raise ApiError(429, "rate_limited", "Too many attempts, try again later")
             try:
                 req.operator = authenticate(self.ctx, req, route)
             except ApiError as e:
