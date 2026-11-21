@@ -18,6 +18,8 @@ import { renderModel } from './pages/model.js';
 import { renderHealth } from './pages/health.js';
 import { renderSettings } from './pages/settings.js';
 import { renderArchitecture } from './pages/architecture.js';
+import { applyPageHelp } from './help-text.js';
+import { maybeStartFirstVisitTour } from './tour.js';
 
 const page = document.querySelector('#page');
 const names = { overview: 'Overview', policies: 'Rules', chat: 'AI Chat', approvals: 'Approvals', activity: 'Activity', documents: 'Documents', 'security-monitor': 'Security Monitor', 'prompt-injection': 'Prompt Injection', taint: 'Data Taint', 'air-gap': 'Air-Gap', 'tool-permissions': 'Tool Permissions', 'local-tools': 'Local Tools', model: 'AI Model', health: 'Health', settings: 'Settings', architecture: 'Architecture' };
@@ -47,6 +49,7 @@ async function render() {
   page.replaceChildren();
   if (routeMinimum[route] && !mayUse(routeMinimum[route])) {
     page.append(stateCard('This page is read-only for your role', `Your ${currentRole()} account cannot use this page. Contact an administrator if you need access.`, 'error'));
+    applyPageHelp(page, route);
     page.focus({ preventScroll: true }); return;
   }
   if (route === 'overview') await renderOverview(page);
@@ -66,6 +69,7 @@ async function render() {
   else if (route === 'settings') await renderSettings(page);
   else if (route === 'architecture') page.append(renderArchitecture(page));
   else page.append(comingSoon(route));
+  applyPageHelp(page, route);
   page.focus({ preventScroll: true });
 }
 
@@ -88,6 +92,6 @@ if (document.body.classList.contains('console-body')) {
   document.querySelectorAll('[data-route]').forEach((link) => link.addEventListener('click', () => document.querySelector('#sidebar').classList.remove('sidebar-open')));
   setUnauthorizedHandler(() => { sessionStorage.removeItem('clarix-live-session'); logout(); });
   window.addEventListener('hashchange', () => { render().catch((error) => toast(error.message, 'error')); });
-  render().catch((error) => toast(error.message, 'error'));
+  render().then(() => maybeStartFirstVisitTour()).catch((error) => toast(error.message, 'error'));
   }
 }

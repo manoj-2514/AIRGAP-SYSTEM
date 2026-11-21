@@ -1,5 +1,5 @@
 import { el } from '../ui.js';
-import { shell } from './phase3-shared.js';
+import { shell } from './shared.js';
 
 export function renderArchitecture(host){const root=shell('Architecture','A simplified map of how a request passes through Clarix.');const figure=el('figure','architecture-card');const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 900 510');svg.setAttribute('role','img');svg.setAttribute('aria-labelledby','arch-title arch-desc');const title=document.createElementNS(svg.namespaceURI,'title');title.id='arch-title';title.textContent='Clarix request path';const desc=document.createElementNS(svg.namespaceURI,'desc');desc.id='arch-desc';desc.textContent='Browser connects to the backend server and dispatcher, then request processing passes through security checks and local model, tools, document retrieval and audit storage.';svg.append(title,desc);
  const nodes=[['Browser',55,45,190,62],['FastAPI or stdlib server',355,45,240,62],['Dispatcher: routes, auth, limits',355,145,240,62],['Injection scan',45,270,170,58],['Data taint',245,270,170,58],['Policy + tool permission',445,270,190,58],['Approval + sandbox',665,270,190,58],['Ollama (local model)',45,405,190,58],['Local tools',270,405,150,58],['Local RAG',475,405,150,58],['SQLite audit ledger',680,405,185,58]];

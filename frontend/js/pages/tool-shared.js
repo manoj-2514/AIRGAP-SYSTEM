@@ -1,6 +1,6 @@
 import { getTools, setToolPermission, executeTool } from '../api.js';
 import { el, toast } from '../ui.js';
-import { text, state, safeError, labeled, button, badge, validText, canOperate } from './phase3-shared.js';
+import { text, state, safeError, labeled, button, badge, validText, canOperate } from './shared.js';
 
 const levels=['DISABLED','BLOCKED','READ','WRITE','EXECUTE','RESTRICTED'];
 const rank={DISABLED:0,BLOCKED:0,READ:1,WRITE:2,EXECUTE:3,RESTRICTED:4};

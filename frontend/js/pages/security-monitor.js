@@ -2,7 +2,7 @@ import { getSecurityMonitor } from '../api.js';
 import { el } from '../ui.js';
 import { barChart } from '../charts.js';
 import { timeElement } from '../time.js';
-import { text, shell, card, state, safeError, badge } from './phase3-shared.js';
+import { text, shell, card, state, safeError, badge } from './shared.js';
 
 export async function renderSecurityMonitor(host) {
   const root = shell('Security Monitor', 'A recent view of requests that passed or were blocked.', 'Allowed means a check permitted the request. Blocked means a security rule stopped it.'); host.append(root);

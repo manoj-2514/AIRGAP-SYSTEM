@@ -1,6 +1,6 @@
 import { runTaintScenario } from '../api.js';
 import { el } from '../ui.js';
-import { text, shell, card, state, safeError, button, canOperate } from './phase3-shared.js';
+import { text, shell, card, state, safeError, button, canOperate } from './shared.js';
 
 export function renderTaint(host) {
   const root=shell('Data Taint','Labels follow information as the assistant uses it. This helps prevent sensitive content from reaching an unsafe action.','A taint label tracks where information came from and how sensitive it is.');

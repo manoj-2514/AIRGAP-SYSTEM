@@ -1,7 +1,7 @@
 import { getThreats, analyzePrompt } from '../api.js';
 import { USE_MOCKS } from '../config.js';
 import { el, toast } from '../ui.js';
-import { text, shell, card, state, safeError, labeled, button, badge, validText, canOperate } from './phase3-shared.js';
+import { text, shell, card, state, safeError, labeled, button, badge, validText, canOperate } from './shared.js';
 
 export async function renderPromptInjection(host) {
   const root = shell('Prompt Injection', 'Review suspicious instructions and check a message before using it.', 'Prompt injection is text that tries to make an AI ignore its safety instructions.'); host.append(root);

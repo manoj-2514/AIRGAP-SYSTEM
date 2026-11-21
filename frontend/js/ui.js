@@ -15,6 +15,17 @@ export function toast(message, tone = 'info') {
 export function stateCard(title, description, kind = 'empty', actionLabel = '', onAction = null) {
   const box = el('div', `state-card state-${kind}`);
   box.append(el('span', 'state-symbol', kind === 'loading' ? '…' : kind === 'error' ? '!' : '○'), el('h3', '', title), el('p', 'muted', description));
+  if (kind === 'empty') {
+    const words = String(title).toLowerCase();
+    const suggestion = /approval|attention|decision/.test(words) ? 'Ask the assistant to use a tool in Chat to create a request for review.'
+      : /document/.test(words) ? 'Add a local document above, or check its file type and size.'
+        : /passage|search|matching/.test(words) ? 'Try a shorter search or different words.'
+          : /rule|policy/.test(words) ? 'Try changing the search, or reload to refresh the rules.'
+            : /tool/.test(words) ? 'Reload the page to ask the backend for the available tools.'
+              : /activity|event|security|connection/.test(words) ? 'Change the filter or create activity in Chat, then check again.'
+                : 'Try again after using the related page, or refresh to check for new information.';
+    box.append(el('p', 'state-suggestion', suggestion));
+  }
   if (actionLabel && onAction) { const button = el('button', 'button button-secondary', actionLabel); button.type = 'button'; button.addEventListener('click', onAction); box.append(button); }
   return box;
 }

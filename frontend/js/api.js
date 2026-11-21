@@ -17,9 +17,14 @@ export async function api(path, options = {}) {
   try { response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers, credentials: 'same-origin' }); }
   catch { throw new ApiError('Could not reach the backend. Check that it is running on this origin.'); }
   if (response.status === 401) { unauthorized(); throw new ApiError('Your session was not accepted. Please sign in again.', 401); }
+  if (response.status === 403) throw new ApiError('Your role cannot do this. Contact an administrator if you need access.', 403);
+  if (response.status === 429) throw new ApiError('Too many requests. Wait a moment, then try again.', 429);
   if (!response.ok) {
-    let message = `Request failed (${response.status}).`;
-    try { const payload = await response.json(); if (payload?.error?.message) message = payload.error.message; } catch { /* response was not JSON */ }
+    const message = response.status >= 500
+      ? 'The backend could not complete that request. Try again shortly.'
+      : response.status === 404
+        ? 'This service or item is not available. Refresh the page and try again.'
+        : 'The request could not be completed. Check the information and try again.';
     throw new ApiError(message, response.status);
   }
   if (response.status === 204) return null;
