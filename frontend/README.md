@@ -25,7 +25,7 @@ In live mode, `login.html` validates the bearer token with `GET /api/session`. T
 - **AI Chat:** `GET /api/ollama/status`, `POST /api/agent/chat` with `{ message, model, sessionId }`. Slash commands stay on the same chat endpoint. The tab session ID is stored in `sessionStorage`; it is not a token.
 - **Approvals:** `GET /api/approvals`, `POST /api/approvals/{id}/resolve` with `{ decision, note }`. Demo mode also simulates `POST /api/approvals/simulate` locally.
 - **Activity:** `GET /api/audit?limit=500`, `GET /api/audit/verify`, `GET /api/audit/head`. Live verification is performed by the backend. Demo verification uses browser SubtleCrypto SHA-256 and is labelled demo.
-- **Documents:** `GET /api/rag/documents`, multipart `POST /api/rag/ingest` (`file` and `classification`), and `POST /api/rag/query` with `{ q }`. The browser limits uploads to `.txt`, `.md`, `.pdf`, or `.csv`, up to 10 MB, as a convenience; the server remains responsible for validation.
+- **Documents:** `GET /api/rag/documents`, multipart `POST /api/rag/ingest` (`file` and `classification`), and `POST /api/rag/query` with `{ q }`. The browser limits uploads to `.txt`, `.md`, `.pdf`, or `.docx`, up to 10 MB, as a convenience; the server remains responsible for validation.
 - **Settings**, **Health**, Security Monitor, Prompt Injection, Data Taint, Air-Gap, Tool Permissions, Local Tools, AI Model, and Architecture are implemented as phase 3 screens.
 
 Mock fixtures for the implemented screens are in `js/mock/data.js`. In mock mode, chat, approvals, audit verification, document ingest, and search are illustrative only.
@@ -62,6 +62,6 @@ The sidebar now groups the security and system screens. All use same-origin API 
 - **Settings:** public `GET /health` and `GET /api/ollama/status`; UI preferences only. No API or Ollama URL setting is exposed, and the browser never calls Ollama directly.
 - **Architecture:** explanatory diagram based on the current backend dispatcher and components.
 
-Phase 3 preferences (reduced motion, notifications, presentation controls, simulated heartbeat) are local UI settings stored in browser local storage. They contain no credentials. Demo/live selection is a per-tab session setting; switching to live mode opens the login screen, and the bearer token remains in JavaScript memory only. The architecture diagram includes the FastAPI and standard-library server adapters leading to the shared dispatcher. Air-gap guarantees still depend on operating-system controls.
+Phase 3 preferences (reduced motion, notifications, presentation controls, and the last-refreshed indicator) are local UI settings stored in browser local storage. The indicator labels whether the page is using demo data or live backend status. They contain no credentials. Demo/live selection is a per-tab session setting; switching to live mode opens the login screen, and the bearer token remains in JavaScript memory only. The architecture diagram includes the FastAPI and standard-library server adapters leading to the shared dispatcher. Air-gap guarantees still depend on operating-system controls.
 
 Static pages include same-origin CSP restrictions. To use live endpoints, serve the frontend from the same origin as the backend or configure a same-origin reverse proxy. The Python static server alone serves files and does not proxy API requests.

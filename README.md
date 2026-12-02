@@ -10,18 +10,35 @@ Browser (plain HTML/CSS/JavaScript) → FastAPI or stdlib server → security ha
 
 ## Quick start on Windows
 
-Open PowerShell in the project folder and run:
+Install Ollama first, then pull both required models. `CLARIX_DEFAULT_MODEL` must match the chat model you pull. In PowerShell, from the project folder:
 
 ```powershell
 Set-Location -LiteralPath '.\clarix-backend'
-py -m venv .venv
+python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+ollama pull llama3.2:3b
+ollama pull nomic-embed-text
+pip install -r requirements.txt
+$env:CLARIX_DEFAULT_MODEL = 'llama3.2:3b'
 Set-Location ..
 .\run-clarix.ps1
 ```
 
-Open [http://127.0.0.1:8000/login.html](http://127.0.0.1:8000/login.html). On first launch, the launcher generates the admin token and shows it once. Its protected copy is stored at `.clarix-secrets\admin-token.dpapi` using Windows DPAPI. Use `.\run-clarix.ps1 -NewToken` to rotate it.
+For Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`. On Linux or macOS, use `source .venv/bin/activate` instead. The `pypdf` package is included in `requirements.txt` for PDF text extraction. Open [http://127.0.0.1:8000/login.html](http://127.0.0.1:8000/login.html). The launcher creates and displays the admin token once on first run; its protected copy is stored with Windows DPAPI at `.clarix-secrets\admin-token.dpapi`. To rotate it, stop the server and run `..\run-clarix.ps1 -NewToken` from the `clarix-backend` folder, or `.\run-clarix.ps1 -NewToken` from the project root.
+
+Run tests from `clarix-backend` with its virtual environment active:
+
+```powershell
+python -m unittest discover -s tests -t .
+```
+
+## Known limits
+
+- The air-gap guard is software-only. Real isolation depends on the firewall scripts in `deploy/` for Linux/BSD systems.
+- The prompt-injection scanner is rule-based and can miss new or disguised attacks.
+- The audit log is tamper-evident, not tamper-proof.
+- Four shell-related tests are skipped on Windows because they require Linux/WSL behavior.
+- The current installation model supports one organization per install.
 
 ## Optional Slack alerts
 
