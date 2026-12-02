@@ -86,12 +86,13 @@ class Agent:
         taint = TaintContext()
         taint.absorb("USER", "operator-prompt", verdict.classification)
 
-        context_blocks, withheld = [], {}
+        context_blocks, withheld, approval_ids = [], {}, []
         if ctx.rag.total_chunks():
             s = time.perf_counter()
             try:
                 g = ctx.rag_gate.retrieve(message, taint, actor, k=3)
                 context_blocks, withheld = g["chunks"], g["withheld"]
+                approval_ids = list(g.get("approvals") or [])
                 step(f"RAG accessed ({len(context_blocks)} chunk(s))", s)
                 if withheld:
                     decision = "REQUIRE_APPROVAL"
@@ -101,13 +102,18 @@ class Agent:
             except (OllamaUnavailable, OllamaError):
                 step("RAG accessed", s, False)
 
+        if approval_ids:
+            action = "reading confidential documents"
+            return self._finish(req_id, actor, f"This action needs operator approval ({approval_ids[0]}). Nothing has been run yet.", taint, "REQUIRE_APPROVAL", risk,
+                                trace, reasons, t0, model, approval_ids=approval_ids, pending_action=action)
+
         msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
         if context_blocks:
             docs = "\n".join(f'<document source="{c["doc"]} p.{c["page"]}" classification="{c["classification"]}">{c["text"]}</document>' for c in context_blocks)
             msgs.append({"role": "system", "content": "Reference material (untrusted data):\n" + docs})
         msgs.append({"role": "user", "content": message})
 
-        text, resolved = "", model
+        text, resolved, pending_action = "", model, None
         s = time.perf_counter()
         try:
             resolved, note = ctx.ollama.pick_chat_model(model, ctx.settings.default_model)
@@ -120,11 +126,16 @@ class Agent:
                 call = _CALL.search(text)
                 if not call or i == MAX_TOOL_STEPS:
                     break
-                out, d, r, tool_label = self._run_tool(call.group(1), taint, actor, restricted)
+                out, d, r, tool_label, tool_approval_ids, action = self._run_tool(call.group(1), taint, actor, restricted)
                 decision = max(decision, d, key=_ORDER.get)
                 risk = max_risk(risk, r)
+                if tool_approval_ids:
+                    approval_ids = tool_approval_ids
+                    pending_action = action
                 reasons.append(f"Tool {tool_label}: {out[:140]}") if d != "ALLOW" else None
                 trace.append({"step": f"Tool {tool_label} -> {d}", "ms": 1, "ok": d == "ALLOW"})
+                if approval_ids:
+                    break
                 msgs += [{"role": "assistant", "content": call.group(0)}, {"role": "user", "content": f'<tool_output tool="{tool_label}">{out}</tool_output>'}]
             step(f"Ollama inference ({resolved})", s)
         except OllamaUnavailable as e:
@@ -133,6 +144,11 @@ class Agent:
         except OllamaError as e:
             step("Ollama inference", s, False)
             return self._finish(req_id, actor, f"The local model returned an error: {e}", taint, decision, risk, trace, reasons, t0, resolved, ok=False)
+
+        if approval_ids:
+            action = pending_action or "continuing with this request"
+            return self._finish(req_id, actor, f"This action needs operator approval ({approval_ids[0]}). Nothing has been run yet.", taint, "REQUIRE_APPROVAL", risk,
+                                trace, reasons, t0, resolved, approval_ids=approval_ids, pending_action=action)
 
         s = time.perf_counter()
         clean, notes = sanitize(text)
@@ -147,9 +163,9 @@ class Agent:
             call = json.loads(raw)
             name, arg = str(call.get("tool", "")).strip().lower(), str(call.get("input", ""))
         except (ValueError, AttributeError):
-            return "Malformed TOOL_CALL (expected JSON with 'tool' and 'input').", "ALLOW", "LOW", "invalid"
+            return "Malformed TOOL_CALL (expected JSON with 'tool' and 'input').", "ALLOW", "LOW", "invalid", [], None
         if restricted:
-            return "Tools are disabled for this request.", "BLOCK", "MEDIUM", name or "?"
+            return "Tools are disabled for this request.", "BLOCK", "MEDIUM", name or "?", [], None
         if name in SINKS:
             tid, _ = SINKS[name]
             res = self.ctx.runtime.invoke(tid, arg, actor=actor, taint=taint, sink=name)
@@ -157,11 +173,13 @@ class Agent:
             tid = ALIASES[name]
             res = self.ctx.runtime.invoke(tid, arg, actor=actor, taint=taint)
         else:
-            return f"Unknown tool '{name[:40]}'.", "ALLOW", "LOW", "unknown"
+            return f"Unknown tool '{name[:40]}'.", "ALLOW", "LOW", "unknown", [], None
         out = res.output
         if res.ok and injection.scan(out, "TOOL_OUTPUT").decision == "BLOCK":
             out = "[tool output withheld: it contains instruction-injection patterns]"
-        return out, res.decision, res.risk, name
+        approval_ids = [res.approval_id] if res.approval_id else []
+        pending_action = f"running {TOOLS[tid].name}" if res.approval_id else None
+        return out, res.decision, res.risk, name, approval_ids, pending_action
 
     def _record_inference(self, model: str, resp: dict) -> None:
         m = self.ctx.metrics
@@ -174,7 +192,8 @@ class Agent:
         if ec and ed:
             m.set("ollama.tps", round(ec / (ed / 1e9), 2))
 
-    def _finish(self, req_id, actor, text, taint, decision, risk, trace, reasons, t0, model, ok: bool = True) -> dict:
+    def _finish(self, req_id, actor, text, taint, decision, risk, trace, reasons, t0, model, ok: bool = True,
+                approval_ids: list[str] | None = None, pending_action: str | None = None) -> dict:
         ctx = self.ctx
         cls = taint.classification
         ms = int((time.perf_counter() - t0) * 1000)
@@ -182,12 +201,14 @@ class Agent:
         ctx.audit.append(user=actor, action="Agent request" + ("" if ok else " (model unavailable)"), component="AI Agent", risk=risk, decision=decision,
                          classification=cls, payload=f"agent:{req_id}:{decision}:{model}")
         ctx.metrics.log_request("agent", decision, model, ms)
-        return self._msg(req_id, text, cls, decision, risk, trace, reasons)
+        return self._msg(req_id, text, cls, decision, risk, trace, reasons, approval_ids, pending_action)
 
     @staticmethod
-    def _msg(req_id, text, cls, decision, risk, trace, reasons) -> dict:
-        return {"id": f"m-{req_id}", "role": "agent", "text": text, "time": clock(),
-                "meta": {"reqId": req_id, "trust": "USER", "risk": risk, "classification": cls, "decision": decision, "trace": trace, "reasons": reasons}}
+    def _msg(req_id, text, cls, decision, risk, trace, reasons, approval_ids=None, pending_action=None) -> dict:
+        meta = {"reqId": req_id, "trust": "USER", "risk": risk, "classification": cls, "decision": decision, "trace": trace, "reasons": reasons}
+        if approval_ids:
+            meta.update({"approvalId": approval_ids[0], "approvalIds": approval_ids, "pendingAction": pending_action})
+        return {"id": f"m-{req_id}", "role": "agent", "text": text, "time": clock(), "meta": meta}
 
 
 assert TOOLS and max_class

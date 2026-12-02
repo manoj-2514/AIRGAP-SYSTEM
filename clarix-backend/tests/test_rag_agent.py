@@ -2,8 +2,10 @@ import io
 import json
 import unittest
 import zipfile
+from unittest.mock import patch
 
 from clarix.errors import ApiError
+from clarix.rag.embedder import HASH_MODEL, hash_embed
 from tests.helpers import Env
 
 
@@ -106,23 +108,46 @@ class AgentTests(Env):
         self.assertEqual((m["text"], m["meta"]["decision"]), ("The answer is 43.125.", "ALLOW"))
         self.assertIn("<tool_output tool=\"calculator\">43.125</tool_output>", self.fake.chat_calls()[1][1]["messages"][-1]["content"])
 
+    def test_pending_tool_approval_response_hides_model_answer_and_returns_approval_reference(self):
+        self.ctx.tools.set_level("calc", "RESTRICTED")
+        response = {"message": {"role": "assistant", "content": 'TOOL_CALL {"tool": "calculator", "input": "6 * 7"}'},
+                    "eval_count": 40, "eval_duration": 1_000_000_000, "total_duration": 1_500_000_000}
+        with patch.object(self.ctx.ollama, "pick_chat_model", return_value=("llama3", None)), \
+             patch.object(self.ctx.ollama, "chat", return_value=response) as model_chat:
+            reply = self.chat("Please calculate 6 times 7")
+        self.assertEqual(reply["text"], f"This action needs operator approval ({reply['meta']['approvalId']}). Nothing has been run yet.")
+        self.assertNotIn("42", reply["text"])
+        self.assertEqual(reply["meta"]["decision"], "REQUIRE_APPROVAL")
+        self.assertEqual(reply["meta"]["pendingAction"], "running Calculator")
+        self.assertTrue(reply["meta"]["approvalId"].startswith("AP-"))
+        self.assertEqual(reply["meta"]["approvalIds"], [reply["meta"]["approvalId"]])
+        model_chat.assert_called_once()
+        approval = self.ctx.approvals.resolve(reply["meta"]["approvalId"], "APPROVED", "operator")
+        self.assertEqual(approval["result"], "OK: 42")
+
     def test_tool_call_cap(self):
         self.fake.chat_script = ['TOOL_CALL {"tool": "calculator", "input": "1+1"}'] * 10
         self.chat("loop forever")
         self.assertEqual(len(self.fake.chat_calls()), 4)  # 3 tool rounds + final
 
     def test_confidential_documents_are_withheld_until_approved(self):
-        self.ctx.rag.ingest("finance.txt", FIN_TXT, "CONFIDENTIAL", "alice")
+        with patch.object(self.ctx.rag.embedder, "embed_documents",
+                          side_effect=lambda texts: ([hash_embed(text) for text in texts], HASH_MODEL)):
+            self.ctx.rag.ingest("finance.txt", FIN_TXT, "CONFIDENTIAL", "alice")
         m = self.chat("What are the payroll totals in the finance vault?")
         self.assertEqual(m["meta"]["decision"], "REQUIRE_APPROVAL")
-        sent = json.dumps(self.fake.chat_calls()[0][1]["messages"])
-        self.assertNotIn("4.2 million", sent)
+        self.assertEqual(m["text"], f"This action needs operator approval ({m['meta']['approvalIds'][0]}). Nothing has been run yet.")
+        self.assertTrue(m["meta"]["approvalIds"])
+        self.assertEqual(self.fake.chat_calls(), [])
         aps = self.ctx.approvals.list()
         self.assertEqual(len(aps), 1); self.assertEqual(aps[0]["tool"], "Local RAG")
         self.ctx.approvals.resolve(aps[0]["id"], "APPROVED", "bob")
-        self.fake.calls.clear()
-        m2 = self.chat("What are the payroll totals in the finance vault?")
-        self.assertIn("4.2 million", json.dumps(self.fake.chat_calls()[0][1]["messages"]))
+        response = {"message": {"role": "assistant", "content": "The payroll totals are in the approved source."},
+                    "eval_count": 40, "eval_duration": 1_000_000_000, "total_duration": 1_500_000_000}
+        with patch.object(self.ctx.ollama, "pick_chat_model", return_value=("llama3", None)), \
+             patch.object(self.ctx.ollama, "chat", return_value=response) as model_chat:
+            m2 = self.chat("What are the payroll totals in the finance vault?")
+        self.assertIn("4.2 million", json.dumps(model_chat.call_args.args[1]))
         self.assertEqual(m2["meta"]["classification"], "CONFIDENTIAL")
 
     def test_confidential_context_cannot_reach_sinks_even_if_model_tries(self):

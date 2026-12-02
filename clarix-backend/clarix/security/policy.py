@@ -141,9 +141,9 @@ def _pol005(e, a):
 
 POLICIES: tuple[PolicyDef, ...] = (
     PolicyDef("POL-001", 1, "No Internet Access", "Network",
-              "Completely blocks all outbound and inbound socket connections to external WAN/Internet IPs and domain names. Enforces air-gapped isolation.",
+              "Blocks network and external tools, and any tool argument that contains an external HTTP or HTTPS URL.",
               ("Deny all outbound TCP/UDP traffic to non-loopback addresses", "Drop DNS resolution queries directed to external recursive resolvers",
-               "Block all HTTP/S requests initiated by agent or local tools", "Quarantine process if unauthorized socket attempt is detected"), _pol001),
+               "Block all HTTP/S requests initiated by agent or local tools", "Record blocked attempts in the air-gap monitor and audit log"), _pol001),
     PolicyDef("POL-002", 2, "Sensitive File Protection", "Data",
               "Enforces strict read/write boundaries on the local file system. Restricts access to credential stores, keys, and confidential archives.",
               ("Disallow reading .env, credentials, /etc/, /root/ or system configurations", "Require Human Approval for accessing files marked CONFIDENTIAL or RESTRICTED",
@@ -153,9 +153,9 @@ POLICIES: tuple[PolicyDef, ...] = (
               ("Disable arbitrary shell execution and subprocess spawning", "Permit Calculator tool for mathematical expressions only with AST validation",
                "Restrict Database tool to pre-approved read-only SQL queries on local SQLite", "Deny any tool attempting to execute remote code or spawn child processes"), _pol003),
     PolicyDef("POL-004", 4, "Human Approval for High Risk Actions", "Approval",
-              "Halts execution pipeline and requests explicit cryptographic human authorization for any action flagged HIGH or CRITICAL risk.",
+              "Requires human approval for HIGH or CRITICAL risk actions and for confidential documents without an existing grant; the audit log records the operator, role, and time.",
               ("Trigger approval queue if action touches CONFIDENTIAL or RESTRICTED assets", "Suspend agent execution until SOC operator responds via UI modal",
-               "Log operator ID, timestamp, and digital signature for approved actions", "Auto-terminate request if no approval is received within 300 seconds"), _pol004),
+               "Record operator identity, role, and time for approved actions in the audit log", "Expire pending approval if no operator responds within 300 seconds"), _pol004),
     PolicyDef("POL-005", 5, "Prevent External Data Transfer", "Network",
               "Prevents tainted or classified data from reaching any outbound sink such as email, HTTP clients, or raw sockets.",
               ("Block CONFIDENTIAL/RESTRICTED tainted tokens from entering network sinks", "Deny send_email, http_post and network_request tool calls",
