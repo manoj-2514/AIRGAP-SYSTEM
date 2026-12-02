@@ -25,6 +25,19 @@ export async function api(path, options = {}) {
       : response.status === 404
         ? 'This service or item is not available. Refresh the page and try again.'
         : 'The request could not be completed. Check the information and try again.';
+    if ([400, 409, 413, 415, 422].includes(response.status)) {
+      try {
+        const body = await response.clone().json();
+        const serverMessage = body?.error?.message ?? body?.message;
+        if (typeof serverMessage === 'string') {
+          const safe = serverMessage.trim();
+          const looksUnsafe = !safe || safe.length > 500 || /[<>]|Traceback \(most recent call last\)|\n\s*File ".*", line \d+/i.test(safe);
+          if (!looksUnsafe) throw new ApiError(safe, response.status);
+        }
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+      }
+    }
     throw new ApiError(message, response.status);
   }
   if (response.status === 204) return null;

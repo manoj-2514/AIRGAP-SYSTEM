@@ -1,2 +1,3 @@
 -r requirements.txt
 httpx2
+reportlab>=4.0

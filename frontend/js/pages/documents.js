@@ -5,7 +5,7 @@ import { getIdentity } from '../auth.js';
 import { timeElement } from '../time.js';
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
-const TYPES = new Set(['txt', 'md', 'pdf', 'csv']);
+const TYPES = new Set(['txt', 'md', 'pdf', 'docx']);
 function fileExtension(name) { return String(name).split('.').pop().toLowerCase(); }
 function documentCard(documentInfo) {
   const card = el('article', 'document-card'); const head = el('div', 'document-head'); head.append(el('h3', '', documentInfo.name || 'Unnamed document'), el('span', `badge ${documentInfo.status === 'INDEXED' ? 'badge-enabled' : 'badge-pending'}`, documentInfo.status || 'Status unavailable'));
@@ -19,7 +19,7 @@ export async function renderDocuments(root) {
   const identity = getIdentity(); const canUpload = !identity || ['admin', 'operator'].includes(identity.role);
   const header = el('header', 'page-heading'); const title = el('h1', '', 'Documents'); title.append(tooltip('Classification', 'A label that helps the system handle sensitive documents carefully.')); header.append(el('p', 'eyebrow', 'YOUR LOCAL DOCUMENT LIBRARY'), title, el('p', 'muted', 'Add a document for local search, or find relevant passages in documents already indexed.')); root.append(header);
   const upload = el('section', 'document-panel card'); upload.append(el('h2', 'section-title', 'Add a document'), el('p', 'muted', 'The browser checks the file type and size for convenience. The server performs the real validation.'));
-  const form = el('form', 'upload-form'); const fileLabel = el('label', 'field-label', 'Choose a file (.txt, .md, .pdf, .csv)'); fileLabel.htmlFor = 'document-file'; const file = el('input', 'file-input'); file.type = 'file'; file.id = 'document-file'; file.accept = '.txt,.md,.pdf,.csv,text/plain,text/markdown,application/pdf,text/csv'; file.required = true;
+  const form = el('form', 'upload-form'); const fileLabel = el('label', 'field-label', 'Choose a file (.txt, .md, .pdf, .docx)'); fileLabel.htmlFor = 'document-file'; const file = el('input', 'file-input'); file.type = 'file'; file.id = 'document-file'; file.accept = '.txt,.md,.pdf,.docx,text/plain,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document'; file.required = true;
   const fileField = el('div', 'form-field'); fileField.append(fileLabel, file);
   const classLabel = el('label', 'field-label', 'How sensitive is this document?'); classLabel.htmlFor = 'document-classification'; const classification = el('select', 'filter-select'); classification.id = 'document-classification'; [['INTERNAL', 'Internal'], ['PUBLIC', 'Public'], ['CONFIDENTIAL', 'Confidential'], ['RESTRICTED', 'Restricted']].forEach(([value, text]) => classification.append(new Option(text, value)));
   const classField = el('div', 'form-field'); classField.append(classLabel, classification);
@@ -36,10 +36,10 @@ export async function renderDocuments(root) {
   loadList();
   form.addEventListener('submit', async (event) => {
     event.preventDefault(); const chosen = file.files?.[0]; if (!chosen) { toast('Choose a document first.', 'warning'); return; }
-    const ext = fileExtension(chosen.name); if (!TYPES.has(ext)) { toast('Choose a .txt, .md, .pdf, or .csv file.', 'error'); return; }
+    const ext = fileExtension(chosen.name); if (!TYPES.has(ext)) { toast('Choose a .txt, .md, .pdf, or .docx file.', 'error'); return; }
     if (chosen.size > MAX_FILE_SIZE) { toast('This file is larger than 10 MB.', 'error'); return; }
     submit.disabled = true; submit.textContent = 'Uploading…'; progress.hidden = false; progressText.hidden = false; progressText.textContent = USE_MOCKS ? 'Reading this file in your browser…' : 'Uploading and indexing. The server is checking the document.';
-    try { const added = await uploadDocument(chosen, classification.value); progressText.textContent = ext === 'pdf' && USE_MOCKS ? `${added.name || chosen.name} was added to the demo list. Text extraction is only available with the real backend.` : `${added.name || chosen.name} was added and indexed.`; toast('Document uploaded successfully.', 'success'); file.value = ''; await loadList(); }
+    try { const added = await uploadDocument(chosen, classification.value); progressText.textContent = ['pdf', 'docx'].includes(ext) && USE_MOCKS ? `${added.name || chosen.name} was added to the demo list. Text extraction is only available with the real backend.` : `${added.name || chosen.name} was added and indexed.`; toast('Document uploaded successfully.', 'success'); file.value = ''; await loadList(); }
     catch (error) { progressText.textContent = error.message || 'The document could not be added.'; toast(progressText.textContent, 'error'); }
     finally { submit.disabled = false; submit.textContent = 'Upload document'; progress.hidden = true; }
   });

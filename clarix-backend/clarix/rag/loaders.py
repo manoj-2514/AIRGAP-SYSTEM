@@ -13,7 +13,7 @@ MAX_PAGES, MAX_DOCX_XML = 500, 20 * 1024 * 1024
 def extract_pages(filename: str, data: bytes) -> list[tuple[int, str]]:
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXT:
-        raise ApiError(415, "unsupported_type", f"Supported file types: {', '.join(ALLOWED_EXT)}")
+        raise ApiError(400, "unsupported_type", f"Supported file types: {', '.join(ALLOWED_EXT)}")
     if ext in (".txt", ".md"):
         text = data.decode("utf-8", "replace")
         return [(i + 1, p) for i, p in enumerate(text.split("\f")) if p.strip()] or [(1, text)]
@@ -34,7 +34,7 @@ def extract_pages(filename: str, data: bytes) -> list[tuple[int, str]]:
     try:
         from pypdf import PdfReader
     except ImportError:
-        raise ApiError(415, "pdf_support_missing", "PDF support needs the optional 'pypdf' package (pip install pypdf).") from None
+        raise ApiError(415, "pdf_support_missing", "PDF support is not installed on this server.") from None
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:

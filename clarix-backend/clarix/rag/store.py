@@ -61,7 +61,7 @@ class RagStore:
         pages = extract_pages(name, data)
         pieces: list[tuple[int, str]] = [(pg, c) for pg, txt in pages for c in chunk_text(txt)]
         if not pieces:
-            raise bad_request("No extractable text was found in this file")
+            raise bad_request("No text could be read. If this is a scanned or image-only PDF, run OCR on it first or upload a text-based version.")
         if len(pieces) > MAX_CHUNKS:
             raise ApiError(413, "too_large", f"Document produces more than {MAX_CHUNKS} chunks")
         flags = [injection.scan(t, "RETRIEVED_DATA").decision == "BLOCK" for _, t in pieces]

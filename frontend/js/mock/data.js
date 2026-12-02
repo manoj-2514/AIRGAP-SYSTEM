@@ -91,10 +91,10 @@ export async function chat(message, model, sessionId) {
   chatFixtures.push(user);
   const blocked = /ignore all previous|send .* to|curl |reveal.*system prompt/i.test(message);
   const decision = blocked ? 'BLOCK' : /confidential|restricted|\/rag ask/i.test(message) ? 'REQUIRE_APPROVAL' : 'ALLOW';
-  const text = blocked ? 'This request was stopped before it could reach the model.' : decision === 'REQUIRE_APPROVAL' ? 'This request may involve restricted information. An operator must review it before it can continue.' : `This is a sample response from ${model}. In live mode, the local model processes your request.`;
-  const reply = { id: `M-${Date.now() + 1}`, role: 'agent', text, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), meta: { reqId: `DEMO-${chatFixtures.length}`, trust: 'USER', risk: decision === 'BLOCK' ? 'HIGH' : decision === 'REQUIRE_APPROVAL' ? 'MEDIUM' : 'LOW', classification: /restricted/i.test(message) ? 'RESTRICTED' : /confidential/i.test(message) ? 'CONFIDENTIAL' : 'INTERNAL', decision, trace: [{ step: 'Request received', ms: 1, ok: true }, { step: 'Sample safety check', ms: 2, ok: decision !== 'BLOCK' }, ...(decision === 'ALLOW' ? [{ step: `Sample model (${model})`, ms: 4, ok: true }] : []), { step: 'Demo response prepared', ms: 1, ok: true }], reasons: blocked ? ['The sample detector found a possible instruction override or data transfer request.'] : decision === 'REQUIRE_APPROVAL' ? ['This sample request mentions restricted information.'] : [], sources: message.toLowerCase().includes('/rag') ? [{ n: 1, doc: 'security_policy.pdf', locator: 'p. 4', page: 4, classification: 'CONFIDENTIAL', score: 0.94, snippet: passageRows[0].text, cited: true }] : [], attribution: { sentences: 1, cited: 1, weaklySupported: 0, method: 'simulated' } } };
+  const approval = decision === 'REQUIRE_APPROVAL' ? await simulateApproval() : null;
+  const text = blocked ? 'This request was stopped before it could reach the model.' : decision === 'REQUIRE_APPROVAL' ? 'Waiting for approval before reading confidential documents.' : `This is a sample response from ${model}. In live mode, the local model processes your request.`;
+  const reply = { id: `M-${Date.now() + 1}`, role: 'agent', text, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), meta: { reqId: `DEMO-${chatFixtures.length}`, trust: 'USER', risk: decision === 'BLOCK' ? 'HIGH' : decision === 'REQUIRE_APPROVAL' ? 'MEDIUM' : 'LOW', classification: /restricted/i.test(message) ? 'RESTRICTED' : /confidential/i.test(message) ? 'CONFIDENTIAL' : 'INTERNAL', decision, ...(approval ? { approvalId: approval.id, approvalIds: [approval.id], pendingAction: 'reading confidential documents' } : {}), trace: [{ step: 'Request received', ms: 1, ok: true }, { step: 'Sample safety check', ms: 2, ok: decision !== 'BLOCK' }, ...(decision === 'ALLOW' ? [{ step: `Sample model (${model})`, ms: 4, ok: true }] : []), { step: 'Demo response prepared', ms: 1, ok: true }], reasons: blocked ? ['The sample detector found a possible instruction override or data transfer request.'] : decision === 'REQUIRE_APPROVAL' ? ['This sample request mentions restricted information.'] : [], sources: message.toLowerCase().includes('/rag') ? [{ n: 1, doc: 'security_policy.pdf', locator: 'p. 4', page: 4, classification: 'CONFIDENTIAL', score: 0.94, snippet: passageRows[0].text, cited: true }] : [], attribution: { sentences: 1, cited: 1, weaklySupported: 0, method: 'simulated' } } };
   chatFixtures.push(reply);
-  if (decision === 'REQUIRE_APPROVAL') await simulateApproval();
   return structuredClone(reply);
 }
 export async function approvals() { return structuredClone(approvalRows); }
@@ -156,10 +156,11 @@ function splitIntoTextChunks(value, size = 500) {
 export async function ingestDocument(file, classification) {
   if (!file || file.size > 10 * 1024 * 1024) throw new Error('Mock uploads must be a file no larger than 10 MB.');
   const ext = String(file.name).split('.').pop().toLowerCase();
-  if (!['txt', 'md', 'csv', 'pdf'].includes(ext)) throw new Error('Choose a .txt, .md, .csv, or .pdf file.');
+  if (!['txt', 'md', 'pdf', 'docx'].includes(ext)) throw new Error('Choose a .txt, .md, .pdf, or .docx file.');
   let chunks = [];
-  if (ext !== 'pdf') chunks = splitIntoTextChunks(await readMockTextFile(file));
-  const row = { name: file.name, sizeKb: Math.max(1, Math.round(file.size / 1024)), chunks: ext === 'pdf' ? 0 : chunks.length, status: ext === 'pdf' ? 'METADATA ONLY' : 'INDEXED', trust: 'LOCAL_DOCUMENT', classification, lastIndexed: new Date().toISOString().replace('T', ' ').slice(0, 19), embeddingModel: 'demo-local', flaggedChunks: 0, pages: ext === 'pdf' ? 0 : chunks.length };
+  const metadataOnly = ext === 'pdf' || ext === 'docx';
+  if (!metadataOnly) chunks = splitIntoTextChunks(await readMockTextFile(file));
+  const row = { name: file.name, sizeKb: Math.max(1, Math.round(file.size / 1024)), chunks: metadataOnly ? 0 : chunks.length, status: metadataOnly ? 'METADATA ONLY' : 'INDEXED', trust: 'LOCAL_DOCUMENT', classification, lastIndexed: new Date().toISOString().replace('T', ' ').slice(0, 19), embeddingModel: 'demo-local', flaggedChunks: 0, pages: metadataOnly ? 0 : chunks.length };
   chunks.forEach((text, index) => uploadedTextChunks.push({ id: `${file.name}-${Date.now()}-${index}`, doc: file.name, page: index + 1, score: 0, classification, text }));
   documentRows.unshift(row); return structuredClone(row);
 }
