@@ -12,6 +12,7 @@ from unittest.mock import patch
 from clarix.web.routes import ROUTES
 from clarix.web.core import Dispatcher, Request
 from clarix.web.stdlib_server import make_server
+from clarix.rag.embedder import HASH_MODEL, hash_embed
 from tests.helpers import Env
 
 TOKEN = "t" * 24
@@ -120,16 +121,17 @@ class DevMode(ApiBase):
         self.assertEqual((r["ok"], r["decision"]), (False, "BLOCK"))
 
     def test_approvals_flow(self):
-        s, r, _ = self.call("POST", "/api/tools/shell/execute", {"input": "uname -s"})
+        self.ctx.tools.set_level("calc", "RESTRICTED")
+        s, r, _ = self.call("POST", "/api/tools/calc/execute", {"input": "7 * 2"})
         self.assertEqual(r["decision"], "REQUIRE_APPROVAL")
         s, lst, _ = self.call("GET", "/api/approvals")
         a = lst[0]
         self.assertTrue({"id", "createdAt", "requestedAt", "policyId", "reason", "risk", "classification", "action", "tool", "resource", "requester", "status"} <= set(a))
-        # POL-003 matches first because shell permission is RESTRICTED; POL-004
-        # also requires approval because the shell tool is HIGH risk.
+        self.assertEqual(a["kind"], "tool")
+        # POL-003 requires approval because calculator permission is RESTRICTED.
         self.assertEqual(a["policyId"], "POL-003")
         self.assertIn("POL-003", a["reason"])
-        self.assertIn("POL-004", a["reason"])
+        self.assertNotIn("POL-004", a["reason"])
         self.assertTrue(a["reason"]); self.assertEqual(a["requestedAt"], a["createdAt"])
         s, done, _ = self.call("POST", f"/api/approvals/{a['id']}/resolve", {"decision": "APPROVED", "note": "ok"})
         self.assertEqual((s, done["status"], done["resolvedBy"]), (200, "APPROVED", "dev-operator"))
@@ -138,11 +140,7 @@ class DevMode(ApiBase):
         self.assertEqual(resolution["user"], "dev-operator")
         self.assertIn("role: admin", resolution["action"])
         self.assertIn("role=admin", resolution["payload"])
-        if sys.platform == "win32":
-            self.assertIn("This tool needs Linux or WSL", done["result"])
-            self.assertIn("execution-failed", " ".join(e["payload"] for e in self.ctx.audit.list()))
-        else:
-            self.assertTrue(done["result"].startswith("OK:"), done["result"])
+        self.assertEqual(done["result"], "OK: 14")
         self.assertEqual(self.call("POST", f"/api/approvals/{a['id']}/resolve", {"decision": "DENIED"})[0], 409)
         self.assertEqual(self.call("POST", "/api/approvals/AP-9999/resolve", {"decision": "DENIED"})[0], 404)
         self.assertEqual(self.call("POST", f"/api/approvals/{a['id']}/resolve", {"decision": "MAYBE"})[0], 400)
@@ -156,7 +154,7 @@ class DevMode(ApiBase):
         s, docs, _ = self.call("GET", "/api/rag/documents")
         self.assertEqual(len(docs), 1)
         s, res, _ = self.call("POST", "/api/rag/query", {"q": "air-gap mandate"})
-        self.assertIn("Air-Gap", res[0]["text"])
+        self.assertIn("Air-Gap", res["passages"][0]["text"])
         s, d2, _ = self.call("POST", "/api/rag/ingest", {"name": "notes.md", "classification": "PUBLIC", "text": "Some plain notes about the project roadmap."})
         self.assertEqual(s, 200)
         for bad in ({"name": "x.exe", "classification": "PUBLIC", "text": "hello world"}, {"name": "n.txt", "classification": "BOGUS", "text": "hello world"}, {"name": "n.txt"}):
@@ -183,6 +181,9 @@ class DevMode(ApiBase):
     def test_ollama_status_and_benchmark(self):
         s, o, _ = self.call("GET", "/api/ollama/status")
         self.assertTrue(o["online"]); self.assertEqual(o["models"][0]["id"], "llama3:latest")
+        self.assertEqual(o["selectedChatModel"], "llama3:latest")
+        self.assertTrue(o["configuredDefaultAvailable"])
+        self.assertTrue(all("embed" not in model["id"].lower() for model in o["chatModels"]))
         self.assertEqual(set(o["models"][0]), {"id", "label", "params", "status", "context", "requests", "avgResponse", "sizeGb"})
         self.assertEqual((o["models"][0]["status"], o["models"][0]["context"]), ("ONLINE", 8192))
         self.assertIn("GPU", o["accel"])
@@ -190,6 +191,16 @@ class DevMode(ApiBase):
         self.assertEqual((s, b["tokensPerSec"]), (200, 40.0))
         self.assertEqual(self.call("POST", "/api/ollama/benchmark", {"model": "llama3", "temperature": 9, "topP": 0.9})[0], 400)
         self.assertEqual(self.call("POST", "/api/ollama/benchmark", {"model": "nope", "temperature": 0.2, "topP": 0.9})[0], 404)
+
+    def test_ollama_status_uses_first_installed_chat_model_when_default_missing(self):
+        self.fake.models = [
+            {"name": "nomic-embed-text:latest", "size": 1, "details": {"parameter_size": "137M"}},
+            {"name": "qwen2.5:3b", "size": 2, "details": {"parameter_size": "3B"}},
+        ]
+        _, status, _ = self.call("GET", "/api/ollama/status")
+        self.assertEqual(status["selectedChatModel"], "qwen2.5:3b")
+        self.assertFalse(status["configuredDefaultAvailable"])
+        self.assertEqual([model["id"] for model in status["chatModels"]], ["qwen2.5:3b"])
 
     def test_audit_endpoints(self):
         self.call("POST", "/api/tools/calc/execute", {"input": "1+1"})
@@ -311,7 +322,8 @@ class AuthMode(ApiBase):
         self.assertEqual(self.call("GET", "/api/overview", headers={"Authorization": f"Bearer {TOKEN}"})[0], 200)
 
     def test_operator_identity_comes_from_the_token_not_a_header(self):
-        s, r, _ = self.call("POST", "/api/tools/shell/execute", {"input": "uname -s"}, headers={"Authorization": f"Bearer {TOKEN}", "X-Operator-Id": "mallory"})
+        self.ctx.tools.set_level("calc", "RESTRICTED")
+        s, r, _ = self.call("POST", "/api/tools/calc/execute", {"input": "7 * 2"}, headers={"Authorization": f"Bearer {TOKEN}", "X-Operator-Id": "mallory"})
         aid = r["approvalId"]
         s, done, _ = self.call("POST", f"/api/approvals/{aid}/resolve", {"decision": "DENIED"}, headers={"Authorization": "Bearer " + "b" * 20, "X-Operator-Id": "mallory"})
         self.assertEqual(done["resolvedBy"], "bob")
@@ -353,7 +365,8 @@ class RoleMode(ApiBase):
             self.assertEqual(self.call(method, path, body, headers=headers)[0], 403, path)
 
     def test_operator_can_resolve_and_audit_contains_name_and_role(self):
-        _, executed, _ = self.call("POST", "/api/tools/shell/execute", {"input": "uname -s"}, headers=self.auth("o" * 24))
+        self.ctx.tools.set_level("calc", "RESTRICTED")
+        _, executed, _ = self.call("POST", "/api/tools/calc/execute", {"input": "7 * 2"}, headers=self.auth("o" * 24))
         aid = executed["approvalId"]
         s, resolved, _ = self.call("POST", f"/api/approvals/{aid}/resolve", {"decision": "DENIED"}, headers=self.auth("o" * 24))
         self.assertEqual((s, resolved["resolvedBy"]), (200, "Omar"))
@@ -364,9 +377,102 @@ class RoleMode(ApiBase):
         self.assertTrue(self.ctx.audit.verify()["ok"])
 
     def test_viewer_cannot_resolve_an_approval(self):
-        _, executed, _ = self.call("POST", "/api/tools/shell/execute", {"input": "uname -s"}, headers=self.auth("o" * 24))
+        self.ctx.tools.set_level("calc", "RESTRICTED")
+        _, executed, _ = self.call("POST", "/api/tools/calc/execute", {"input": "7 * 2"}, headers=self.auth("o" * 24))
         status, _, _ = self.call("POST", f"/api/approvals/{executed['approvalId']}/resolve", {"decision": "DENIED"}, headers=self.auth("v" * 24))
         self.assertEqual(status, 403)
+
+    def test_checkpoint_file_size_limit_is_audited_once_for_repeated_failures(self):
+        raw = (b"x" + str(self.tmp).encode("utf-8"))
+        raw = raw + b"x" * (4097 - len(raw))
+        headers = self.auth("o" * 24)
+        for _ in range(2):
+            status, result, _ = self.call("POST", "/api/audit/checkpoint/verify", raw=raw, headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual((result["ok"], result["reasonCode"]), (False, "checkpoint_too_large"))
+            self.assertIn("4 KB", result["message"])
+        failures = [e for e in self.ctx.audit.list() if e["component"] == "Audit Integrity"]
+        self.assertEqual(len(failures), 1)
+
+    def test_viewer_can_check_checkpoint_but_cannot_save_one(self):
+        status, checkpoint, _ = self.call("POST", "/api/audit/checkpoint", {}, headers=self.auth("o" * 24))
+        self.assertEqual(status, 200)
+        self.assertEqual(set(checkpoint), {"sequence", "eventId", "hash", "checkpointTime", "formatVersion"})
+        saved = next(e for e in self.ctx.audit.list() if e["action"] == "Audit checkpoint generated for external storage")
+        self.assertEqual(saved["user"], "Omar")
+        body = json.dumps(checkpoint).encode("utf-8")
+        status, result, _ = self.call("POST", "/api/audit/checkpoint/verify", raw=body, headers=self.auth("v" * 24))
+        self.assertEqual((status, result["ok"], result["reasonCode"]), (200, True, "checkpoint_matches"))
+        self.assertEqual(self.call("POST", "/api/audit/checkpoint", {}, headers=self.auth("v" * 24))[0], 403)
+
+
+class DocumentDeleteApi(Env):
+    tokens = {"a" * 24: "Ada", "o" * 24: "Omar", "v" * 24: "Vera"}
+    roles = {"a" * 24: "admin", "o" * 24: "operator", "v" * 24: "viewer"}
+
+    def setUp(self):
+        super().setUp()
+        self.dispatcher = Dispatcher(self.ctx, ROUTES)
+
+    def call_delete(self, path, token="a" * 24):
+        request = Request("DELETE", path, headers={"authorization": f"Bearer {token}"}, client="127.0.0.1")
+        return self.dispatcher(request)
+
+    def ingest(self, name="delete me.txt", classification="CONFIDENTIAL"):
+        with patch.object(self.ctx.rag.embedder, "embed_documents",
+                          side_effect=lambda texts: ([hash_embed(text) for text in texts], HASH_MODEL)):
+            return self.ctx.rag.ingest(name, b"Unique lighthouse passage for deletion testing.", classification, "Ada")
+
+    def test_admin_delete_removes_document_chunks_grants_and_pending_approvals_and_allows_reupload(self):
+        self.ingest()
+        self.ctx.grants.grant("delete me.txt", "Ada")
+        pending = self.ctx.approvals.create(action="Read confidential document delete me.txt", tool="Local RAG", resource="delete me.txt",
+                                            risk="HIGH", classification="CONFIDENTIAL", requester="Agent (Ada)",
+                                            pending={"kind": "rag_read", "doc": "delete me.txt"}, policy_id="POL-004")
+        self.assertTrue((self.settings.workspace / "delete me.txt").is_file())
+
+        status, result, _ = self.call_delete("/api/rag/documents/delete%20me.txt")
+        self.assertEqual((status, result), (200, {"name": "delete me.txt", "chunksRemoved": 1}))
+        self.assertEqual(self.ctx.rag.documents(), [])
+        self.assertEqual(self.ctx.db.one("SELECT COUNT(*) n FROM rag_chunks WHERE doc_name='delete me.txt'")["n"], 0)
+        self.assertEqual(self.ctx.rag.search("lighthouse passage"), [])
+        self.assertFalse(self.ctx.grants.has("delete me.txt"))
+        closed = self.ctx.approvals.get(pending["id"])
+        self.assertEqual((closed["status"], closed["note"]), ("DENIED", "Document deleted"))
+        self.assertFalse((self.settings.workspace / "delete me.txt").exists())
+        deletion = next(e for e in reversed(self.ctx.audit.list()) if e["action"].startswith("Document deleted:"))
+        self.assertEqual((deletion["user"], deletion["classification"]), ("Ada", "CONFIDENTIAL"))
+        self.assertIn("1 chunks removed", deletion["action"])
+        self.assertTrue(self.ctx.audit.verify()["ok"])
+        self.ingest("delete me.txt", "PUBLIC")
+        self.assertEqual([item["name"] for item in self.ctx.rag.documents()], ["delete me.txt"])
+
+    def test_missing_document_returns_404_not_found(self):
+        status, body, _ = self.call_delete("/api/rag/documents/missing.txt")
+        self.assertEqual(status, 404)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_operator_and_viewer_are_forbidden_and_document_remains(self):
+        self.ingest("protected.txt", "PUBLIC")
+        for token in ("o" * 24, "v" * 24):
+            with self.subTest(role=self.ctx.settings.api_roles[token]):
+                self.assertEqual(self.call_delete("/api/rag/documents/protected.txt", token)[0], 403)
+        self.assertEqual([item["name"] for item in self.ctx.rag.documents()], ["protected.txt"])
+
+    def test_path_traversal_is_rejected_without_touching_outside_file(self):
+        outside = self.settings.workspace.parent / "outside.txt"
+        outside.write_text("keep this outside file", encoding="utf-8")
+        self.ingest("outside.txt", "PUBLIC")
+        status, _, _ = self.call_delete("/api/rag/documents/%2E%2E%2Foutside.txt")
+        self.assertEqual(status, 400)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep this outside file")
+        self.assertEqual([item["name"] for item in self.ctx.rag.documents()], ["outside.txt"])
+
+    def test_missing_workspace_copy_does_not_prevent_delete(self):
+        self.ingest("missing-copy.txt", "PUBLIC")
+        (self.settings.workspace / "missing-copy.txt").unlink()
+        status, result, _ = self.call_delete("/api/rag/documents/missing-copy.txt")
+        self.assertEqual((status, result["name"]), (200, "missing-copy.txt"))
 
 
 class FailedLogin(Env):

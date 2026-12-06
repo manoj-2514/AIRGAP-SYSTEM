@@ -8,6 +8,8 @@ Clarix is a local AI assistant with a security layer around requests and tool us
 
 Browser (plain HTML/CSS/JavaScript) → FastAPI or stdlib server → security harness (injection scan, taint labels, policy engine POL-001 to POL-005, tool allowlist, human approval, hash-chained audit log in SQLite) → local Ollama, local RAG, and sandboxed tools.
 
+Administrators can delete indexed documents and their pending read approvals; the audit history is retained.
+
 ## Quick start on Windows
 
 Install Ollama first, then pull both required models. `CLARIX_DEFAULT_MODEL` must match the chat model you pull. In PowerShell, from the project folder:

@@ -33,6 +33,19 @@ class DotEnv(unittest.TestCase):
         self.assertEqual(settings.api_tokens, {"a" * 24: "Ada", "o" * 24: "Omar", "v" * 24: "Vera"})
         self.assertEqual(settings.api_roles, {"a" * 24: "admin", "o" * 24: "operator", "v" * 24: "viewer"})
 
+    def test_rag_and_ollama_runtime_defaults_and_overrides(self):
+        defaults = Settings.from_env({})
+        self.assertEqual((defaults.rag_relative_cut, defaults.rag_min_score_neural, defaults.rag_min_score_lexical), (0.8, 0.5, 0.1))
+        self.assertEqual((defaults.chat_timeout_s, defaults.num_ctx, defaults.keep_alive), (240.0, 4096, "30m"))
+        self.assertEqual((defaults.chat_num_predict, defaults.rag_num_predict, defaults.rag_debug), (400, 350, False))
+        configured = Settings.from_env({"CLARIX_RAG_RELATIVE_CUT": "0.7", "CLARIX_RAG_MIN_SCORE_NEURAL": "0.6",
+                                        "CLARIX_CHAT_TIMEOUT_S": "180", "CLARIX_NUM_CTX": "8192",
+                                        "CLARIX_KEEP_ALIVE": "45m", "CLARIX_CHAT_NUM_PREDICT": "300",
+                                        "CLARIX_RAG_NUM_PREDICT": "250", "CLARIX_RAG_DEBUG": "1"})
+        self.assertEqual((configured.rag_relative_cut, configured.rag_min_score_neural), (0.7, 0.6))
+        self.assertEqual((configured.chat_timeout_s, configured.num_ctx, configured.keep_alive), (180.0, 8192, "45m"))
+        self.assertEqual((configured.chat_num_predict, configured.rag_num_predict, configured.rag_debug), (300, 250, True))
+
     def test_legacy_single_token_remains_an_operator(self):
         settings = Settings.from_env({"CLARIX_API_TOKEN": "t" * 24})
         self.assertEqual(settings.api_tokens, {"t" * 24: "operator"})

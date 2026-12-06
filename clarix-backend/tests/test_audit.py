@@ -33,6 +33,55 @@ class AuditTests(Env):
         c.execute("DROP TRIGGER audit_no_update"); c.execute("DROP TRIGGER audit_no_delete")  # attacker with DB write access
         c.execute(sql)
 
+    @staticmethod
+    def _checkpoint(entry):
+        return {"sequence": int(entry["id"][4:]), "eventId": entry["id"], "hash": entry["hash"],
+                "checkpointTime": entry["timestamp"], "formatVersion": 1}
+
+    def test_checkpoint_still_matches_after_new_entries_are_appended(self):
+        checkpoint = self._checkpoint(self.add(2)[-1])
+        self.add()
+        result = self.ctx.audit.verify_checkpoint(checkpoint)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["reasonCode"], "checkpoint_matches")
+
+    def test_checkpoint_fails_when_normal_chain_verification_fails(self):
+        checkpoint = self._checkpoint(self.add(2)[-1])
+        self._tamper("UPDATE audit_events SET action='forged' WHERE seq=1")
+        result = self.ctx.audit.verify_checkpoint(checkpoint)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reasonCode"], "audit_chain_invalid")
+
+    def test_checkpoint_fails_when_log_is_shorter_than_checkpoint(self):
+        checkpoint = self._checkpoint(self.add(3)[-1])
+        self._tamper("DELETE FROM audit_events WHERE seq=3")
+        self.assertTrue(self.ctx.audit.verify()["ok"])  # removing only the tail leaves a valid shorter chain
+        result = self.ctx.audit.verify_checkpoint(checkpoint)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reasonCode"], "checkpoint_ahead_of_log")
+
+    def test_checkpoint_fails_when_event_id_or_hash_at_sequence_differs(self):
+        checkpoint = self._checkpoint(self.add(2)[-1])
+        wrong_id = {**checkpoint, "eventId": "EVT-000001"}
+        wrong_hash = {**checkpoint, "hash": "f" * 64}
+        self.assertEqual(self.ctx.audit.verify_checkpoint(wrong_id)["reasonCode"], "checkpoint_event_mismatch")
+        self.assertEqual(self.ctx.audit.verify_checkpoint(wrong_hash)["reasonCode"], "checkpoint_hash_mismatch")
+
+    def test_checkpoint_rejects_malformed_missing_and_wrong_version_files(self):
+        checkpoint = self._checkpoint(self.add()[-1])
+        cases = [
+            ("not an object", "checkpoint_malformed"),
+            ({k: v for k, v in checkpoint.items() if k != "hash"}, "checkpoint_missing_fields"),
+            ({**checkpoint, "formatVersion": 2}, "checkpoint_version_unsupported"),
+            ({**checkpoint, "hash": "bad"}, "checkpoint_malformed"),
+        ]
+        for value, expected in cases:
+            with self.subTest(expected=expected):
+                result = self.ctx.audit.verify_checkpoint(value)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["reasonCode"], expected)
+                self.assertTrue(result["message"])
+
     def test_detects_edited_field_even_when_canonical_and_hash_untouched(self):
         self.add(4)
         self._tamper("UPDATE audit_events SET decision='ALLOW', action='harmless' WHERE seq=2")

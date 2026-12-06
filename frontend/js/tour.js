@@ -3,7 +3,7 @@ import { el } from './ui.js';
 const TOUR_KEY = 'clarix.tourDone';
 const steps = [
   { title: 'Welcome to Clarix', text: 'Clarix is a local AI assistant with checks that help keep its actions within your rules.', route: 'overview' },
-  { title: 'AI Chat', text: 'Ask a question or request a local tool. Clarix checks each request before it continues.', route: 'chat' },
+  { title: 'AI Chat', text: 'Ask a question or request a local tool. Clarix checks each request before it continues. Admins can remove old indexed files from Documents.', route: 'chat' },
   { title: 'Approvals', text: 'When an action needs a person to decide, review it here and choose Approve or Deny.', route: 'approvals' },
   { title: 'Activity', text: 'See recorded actions and decisions. You can check whether the audit log has changed.', route: 'activity' },
   { title: 'Rules and Air-Gap', text: 'Rules set limits for the assistant. Air-Gap shows the reported network posture; the operating system enforces real isolation.', route: 'policies', secondRoute: 'air-gap' }

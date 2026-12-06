@@ -39,9 +39,9 @@ class Context:
         self.policy = PolicyEngine(self.db, self.tools.level, self.grants.has)
         self.approvals = Approvals(self.db, self.audit, settings.approval_timeout_s, self.grants)
         self.threats = ThreatStore(self.db)
-        self.ollama = OllamaClient(settings.ollama_url)
+        self.ollama = OllamaClient(settings.ollama_url, keep_alive=settings.keep_alive, num_ctx=settings.num_ctx)
         self.embedder = Embedder(self.ollama, settings.embed_model, settings.embed_backend)
-        self.rag = RagStore(self.db, self.audit, self.embedder, settings.workspace, settings.max_upload_bytes)
+        self.rag = RagStore(self.db, self.audit, self.embedder, settings.workspace, settings.max_upload_bytes, self.approvals)
         self.rag_gate = RagGate(self)
         self.runtime = ToolRuntime(self)
         self.approvals.resume_tool = self.runtime.resume

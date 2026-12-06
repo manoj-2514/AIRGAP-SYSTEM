@@ -32,7 +32,7 @@ The plain HTML/CSS/JavaScript frontend lives in the project-level `frontend/` di
 | Shell tool | Allow-list of inspection commands, `shell=False`, metacharacters rejected, always needs approval | Code invariant | |
 | Confidential data can't reach sinks | Taint context + POL-005, evaluated for every proposed tool call | Policy | A disabled policy stops enforcing: network sinks stay blocked by the hard lock regardless |
 | Risky actions need a human | `REQUIRE_APPROVAL` suspends the exact action; approve resumes it (re-checked against policy); deny/expiry (300 s) cancels; atomic compare-and-set prevents double resolution | Code | Identity is only as strong as your tokens (`CLARIX_OPERATOR_TOKENS`); dev mode has none |
-| Audit can't be silently edited | Append-only triggers + hash chain over **every** field (`SHA-256(prev + canonical)`); `/api/audit/verify` recomputes from fields | Tamper-**evident** | Someone with DB write access can drop triggers and rewrite the *whole* chain. **Anchor `GET /api/audit/head` somewhere they can't reach** |
+| Audit can't be silently edited | Append-only triggers + hash chain over **every** field (`SHA-256(prev + canonical)`); `/api/audit/verify` recomputes from fields; external checkpoints can be compared to their event | Tamper-**evident**, not prevention | A checkpoint detects changes only if stored somewhere the person who can edit the database cannot also edit (for example, a USB drive). It does not prevent tampering. |
 | Prompt injection detection | Normalising pattern detector (unicode/zero-width/spaced letters/base64) | **Weak by nature** | Paraphrases evade it (there is a test documenting that). It is one layer; the gates above are the real protection |
 | Indirect injection in documents | Chunks scanned at ingest (quarantined, never retrieved) and again at retrieval; tool output scanned before the model sees it | Heuristic | Same limits as above |
 
@@ -42,8 +42,12 @@ The plain HTML/CSS/JavaScript frontend lives in the project-level `frontend/` di
 `GET /api/security/monitor` · `GET /api/airgap` · `POST /api/airgap/probe` · `POST /api/taint/scenario` · `GET /api/policies` ·
 `PATCH /api/policies/{id}` · `GET /api/tools` · `PUT /api/tools/{id}/permission` · `POST /api/tools/{id}/execute` ·
 `GET /api/approvals` · `POST /api/approvals/{id}/resolve` · `POST /api/approvals/simulate` (demo flag) ·
-`GET /api/rag/documents` · `POST /api/rag/ingest` (multipart `file` + `classification`) · `POST /api/rag/query` ·
-`GET /api/ollama/status` · `POST /api/ollama/benchmark` · `GET /api/audit` (`/chain`, `/verify`, `/head`) · `GET /api/health`
+`GET /api/rag/documents` · `POST /api/rag/ingest` (multipart `file` + `classification`) · `DELETE /api/rag/documents/{name}` (admin only; removes indexed text and pending read approvals, keeps audit history) · `POST /api/rag/query` ·
+`GET /api/ollama/status` · `POST /api/ollama/benchmark` · `GET /api/audit` (`/chain`, `/verify`, `/head`) · `POST /api/audit/checkpoint` (operator/admin) · `POST /api/audit/checkpoint/verify` (viewer allowed, 4 KB max) · `GET /api/health`
+
+### External audit checkpoints
+
+On the Activity page, an operator or admin can download a small JSON checkpoint containing only the sequence number, event ID, hash, UTC checkpoint time, and format version. Keep that file somewhere the person who can edit the database cannot also edit, such as a separately controlled USB drive. A viewer may select a saved checkpoint to check it; the file is read in the browser and is not written to the server. The check first verifies the normal chain, then compares the checkpoint to the event at its saved sequence, so later appended events are allowed. A checkpoint detects changes only up to its saved event, only while the checkpoint stays outside the database editor's control, and does not prevent tampering.
 
 Responses use JSON shapes consumed by the plain frontend. Timestamps are **UTC**.
 

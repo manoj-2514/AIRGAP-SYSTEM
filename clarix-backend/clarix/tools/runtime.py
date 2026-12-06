@@ -22,6 +22,7 @@ class ToolResult:
     ms: int = 0
     risk: str = "LOW"
     classification: str = "PUBLIC"
+    sources: list[dict] = field(default_factory=list)
 
 
 class ToolRuntime:
@@ -48,6 +49,14 @@ class ToolRuntime:
         taint = taint or TaintContext()
         arg = (arg or "")[:2000]
         start = time.perf_counter()
+        if tool_id == "shell":
+            try:
+                sandbox.validate_command(self.ctx.settings.workspace, arg)
+            except sandbox.ToolError as e:
+                cls = max_class(self._resource_class(spec, arg), taint.classification)
+                self._audit(actor, spec, f"Rejected invalid shell command: {e}", "BLOCK", spec.risk, cls,
+                            "tool:shell:invalid-input")
+                return ToolResult(False, f"Rejected: {e}", "BLOCK", None, [], 0, spec.risk, cls)
         sink_kind = SINKS[sink][1] if sink in SINKS else None
         a = ActionContext(kind="tool_call", tool_id=tool_id, verb=("WRITE" if sink_kind == "file_write" else spec.verb), resource=arg,
                           resource_class=self._resource_class(spec, arg), sink=sink, sink_kind=sink_kind, user=actor, taint=taint,
@@ -78,6 +87,9 @@ class ToolRuntime:
 
         try:
             out = self._execute(spec, arg, taint, actor)
+            sources = []
+            if isinstance(out, tuple):
+                out, sources = out
         except sandbox.ToolError as e:
             error = str(e)
         except (FileNotFoundError, NotImplementedError) as e:
@@ -96,7 +108,7 @@ class ToolRuntime:
         self._audit(actor, spec, f"Executed {spec.name}", "ALLOW", risk, cls, f"tool:{tool_id}:ok")
         # tool output inherits the trust of its source
         taint.absorb("TOOL_OUTPUT", f"tool:{tool_id}", a.resource_class)
-        return ToolResult(True, out, "ALLOW", None, pol.matched, ms, risk, cls)
+        return ToolResult(True, out, "ALLOW", None, pol.matched, ms, risk, cls, sources)
 
     def resume(self, tool_id: str, arg: str, actor: str, taint_class: str = "PUBLIC") -> ToolResult:
         t = TaintContext()
@@ -118,5 +130,5 @@ class ToolRuntime:
         if spec.id == "shell":
             return sandbox.run_command(ws, arg)
         if spec.id == "rag":
-            return self.ctx.rag_gate.search_for_tool(arg, taint, actor)
+            return self.ctx.rag_gate.search_for_tool(arg, taint, actor, include_sources=True)
         raise sandbox.ToolError(f"{spec.name} has no executor: it is permanently unavailable in an air-gapped deployment")

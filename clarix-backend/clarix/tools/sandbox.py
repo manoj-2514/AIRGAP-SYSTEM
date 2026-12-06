@@ -146,7 +146,7 @@ def system_info() -> str:
 ALLOWED_COMMANDS = {"uname": {"-a", "-s", "-r", "-m"}, "date": {"-u"}, "uptime": set(), "hostname": set(), "whoami": set(), "df": {"-h"}}
 
 
-def run_command(workspace: Path, command_line: str) -> str:
+def _parse_command(workspace: Path, command_line: str) -> tuple[str, list[str], Path | None]:
     if re.search(r"[|&;<>`$(){}\\\n]", command_line or ""):
         raise ToolError("Shell metacharacters are not permitted")
     try:
@@ -156,15 +156,29 @@ def run_command(workspace: Path, command_line: str) -> str:
     if not argv:
         raise ToolError("Empty command")
     cmd, args = argv[0], argv[1:]
-    if cmd == "ls" and len(args) <= 1:
+    if cmd == "ls":
+        if len(args) > 1:
+            raise ToolError("ls accepts at most one workspace path")
         target = resolve_in_workspace(workspace, args[0] if args else ".")
         if not target.is_dir():
             raise ToolError("Not a directory in the workspace")
-        return "\n".join(sorted(x.name + ("/" if x.is_dir() else "") for x in target.iterdir())[:200]) or "(empty)"
+        return cmd, args, target
     if cmd not in ALLOWED_COMMANDS or any(a not in ALLOWED_COMMANDS[cmd] for a in args):
         raise ToolError(f"Command not in the inspection allowlist: {', '.join(sorted(ALLOWED_COMMANDS)) + ', ls'}")
     if platform.system().lower() == "windows":
         raise ToolError("This tool needs Linux or WSL and is not available on this system")
+    return cmd, args, None
+
+
+def validate_command(workspace: Path, command_line: str) -> None:
+    """Check shell syntax, allow-list and workspace boundary without running a command."""
+    _parse_command(workspace, command_line)
+
+
+def run_command(workspace: Path, command_line: str) -> str:
+    cmd, args, target = _parse_command(workspace, command_line)
+    if cmd == "ls":
+        return "\n".join(sorted(x.name + ("/" if x.is_dir() else "") for x in target.iterdir())[:200]) or "(empty)"
     try:
         r = subprocess.run([cmd, *args], capture_output=True, text=True, timeout=5, shell=False, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, cwd=str(workspace.resolve()))
     except FileNotFoundError:

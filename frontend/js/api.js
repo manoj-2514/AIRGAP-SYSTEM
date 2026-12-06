@@ -25,7 +25,7 @@ export async function api(path, options = {}) {
       : response.status === 404
         ? 'This service or item is not available. Refresh the page and try again.'
         : 'The request could not be completed. Check the information and try again.';
-    if ([400, 409, 413, 415, 422].includes(response.status)) {
+    if ([400, 404, 409, 413, 415, 422].includes(response.status)) {
       try {
         const body = await response.clone().json();
         const serverMessage = body?.error?.message ?? body?.message;
@@ -56,7 +56,10 @@ export async function simulateApproval() { return USE_MOCKS ? (await import('./m
 export async function getAudit(limit = 500) { return USE_MOCKS ? (await import('./mock/data.js')).auditEvents() : api(`/api/audit?limit=${encodeURIComponent(limit)}`); }
 export async function verifyAudit() { return USE_MOCKS ? (await import('./mock/data.js')).verifyDemoAudit() : api('/api/audit/verify'); }
 export async function getAuditHead() { return USE_MOCKS ? (await import('./mock/data.js')).auditHead() : api('/api/audit/head'); }
+export async function createAuditCheckpoint() { return api('/api/audit/checkpoint', { method: 'POST', body: '{}' }); }
+export async function verifyAuditCheckpoint(rawJson) { return api('/api/audit/checkpoint/verify', { method: 'POST', body: rawJson, headers: { 'Content-Type': 'application/json' } }); }
 export async function getDocuments() { return USE_MOCKS ? (await import('./mock/data.js')).documents() : api('/api/rag/documents'); }
+export async function deleteDocument(name) { return USE_MOCKS ? (await import('./mock/data.js')).deleteDocument(name) : api(`/api/rag/documents/${encodeURIComponent(name)}`, { method: 'DELETE' }); }
 export async function uploadDocument(file, classification) {
   if (USE_MOCKS) return (await import('./mock/data.js')).ingestDocument(file, classification);
   const form = new FormData(); form.append('classification', classification); form.append('file', file, file.name);

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
+from collections import Counter
 from pathlib import Path
+from urllib.parse import unquote
 
 from ..audit import AuditLog
 from ..classification import norm_class
 from ..db import Database
-from ..errors import ApiError, bad_request, unavailable
+from ..errors import ApiError, bad_request, not_found, unavailable
 from ..llm.ollama import OllamaError, OllamaUnavailable
 from ..security import injection
 from ..util import utcstamp
@@ -26,15 +29,56 @@ def safe_name(name: str) -> str:
 
 
 class RagStore:
-    def __init__(self, db: Database, audit: AuditLog, embedder: Embedder, workspace: Path, max_bytes: int):
+    def __init__(self, db: Database, audit: AuditLog, embedder: Embedder, workspace: Path, max_bytes: int, approvals=None):
         self.db, self.audit, self.embedder, self.workspace, self.max_bytes = db, audit, embedder, workspace, max_bytes
+        self.approvals = approvals
+        self._common_tokens_cache: frozenset[str] | None = None
+        self._common_tokens_lock = threading.Lock()
+
+    def common_tokens(self) -> frozenset[str]:
+        """Return terms found in more than 30% of indexed chunks, cached until the index changes."""
+        if self._common_tokens_cache is not None:
+            return self._common_tokens_cache
+        with self._common_tokens_lock:
+            if self._common_tokens_cache is None:
+                rows = self.db.q("SELECT text FROM rag_chunks")
+                total = len(rows)
+                frequencies: Counter[str] = Counter()
+                for row in rows:
+                    frequencies.update(set(re.findall(r"[a-z]{4,}", row["text"].lower())))
+                self._common_tokens_cache = frozenset(
+                    token for token, count in frequencies.items() if total and count / total > 0.30
+                )
+            return self._common_tokens_cache
+
+    def _invalidate_common_tokens(self) -> None:
+        with self._common_tokens_lock:
+            self._common_tokens_cache = None
 
     def documents(self) -> list[dict]:
         pages = {r["doc_name"]: r["mp"] for r in self.db.q("SELECT doc_name, MAX(page) mp FROM rag_chunks GROUP BY doc_name")}
-        return [{"name": r["name"], "sizeKb": r["size_kb"], "chunks": r["chunks"], "status": r["status"], "trust": r["trust"],
+        review_counts = {}
+        for row in self.db.q("SELECT doc_name, text FROM rag_chunks WHERE flagged=0"):
+            if injection.scan(row["text"], "RETRIEVED_DATA").decision == "REQUIRE_APPROVAL":
+                review_counts[row["doc_name"]] = review_counts.get(row["doc_name"], 0) + 1
+        return [{"name": r["name"], "sizeKb": r["size_kb"], "chunks": r["chunks"], "indexedChunks": max(0, r["chunks"] - r["flagged_chunks"]), "status": r["status"], "trust": r["trust"],
                  "classification": r["classification"], "lastIndexed": r["last_indexed"], "embeddingModel": r["embedding_model"],
-                 "flaggedChunks": r["flagged_chunks"], "pages": pages.get(r["name"], 1)}
+                 "flaggedChunks": r["flagged_chunks"], "reviewChunks": review_counts.get(r["name"], 0), "pages": pages.get(r["name"], 1)}
                 for r in self.db.q("SELECT * FROM rag_documents ORDER BY last_indexed DESC")]
+
+    def document(self, name: str) -> dict | None:
+        row = self.db.one("SELECT * FROM rag_documents WHERE name=?", (name,))
+        return dict(row) if row else None
+
+    def document_chunks(self, name: str) -> list[dict]:
+        rows = self.db.q("SELECT id, page, text, flagged FROM rag_chunks WHERE doc_name=? ORDER BY id", (name,))
+        total = len(rows)
+        result = []
+        for index, row in enumerate(rows, start=1):
+            item = dict(row)
+            item["locator"] = f"p. {row['page']}" if name.lower().endswith(".pdf") else f"section {index}/{total}"
+            result.append(item)
+        return result
 
     def locator(self, doc: str, page: int, chunk_id: int) -> dict:
         """Human-readable position. Page numbers are only real for PDFs (and text with form-feed pages); other
@@ -79,9 +123,53 @@ class RagStore:
                        hashlib.sha256(data).hexdigest(), sum(flags)))
             c.executemany("INSERT INTO rag_chunks(doc_name,page,text,embedding,dim,flagged) VALUES(?,?,?,?,?,?)",
                           [(name, pg, t, pack(v), len(v), 1 if f else 0) for (pg, t), v, f in zip(pieces, vectors, flags)])
+        self._invalidate_common_tokens()
         self.audit.append(user=actor, action=f"Document ingested: {name} ({len(pieces)} chunks, {sum(flags)} quarantined)", component="Local RAG",
                           risk="MEDIUM" if any(flags) else "LOW", decision="ALLOW", classification=cls, payload=f"rag:ingest:{name}:{hashlib.sha256(data).hexdigest()[:16]}")
         return next(d for d in self.documents() if d["name"] == name)
+
+    def delete(self, name: str, actor: str) -> dict:
+        name = unquote(name)
+        if "/" in name or "\\" in name:
+            raise bad_request("Document name must not contain a path separator")
+        safe = safe_name(name)
+        if safe != name:
+            raise bad_request("Document name is not valid")
+
+        with self.audit._lock, self.db.tx() as c:
+            doc = c.execute("SELECT classification FROM rag_documents WHERE name=?", (safe,)).fetchone()
+            if doc is None:
+                raise not_found(f"Document '{safe}' was not found")
+            chunks_removed = c.execute("SELECT COUNT(*) n FROM rag_chunks WHERE doc_name=?", (safe,)).fetchone()["n"]
+            if self.approvals is not None:
+                pending = c.execute("SELECT id FROM approvals WHERE status='PENDING' AND tool='Local RAG' AND resource=?", (safe,)).fetchall()
+                for row in pending:
+                    self.approvals.resolve(row["id"], "DENIED", actor, "Document deleted", role="admin", skip_expire=True)
+            c.execute("DELETE FROM grants WHERE doc_name=?", (safe,))
+            c.execute("DELETE FROM rag_documents WHERE name=?", (safe,))
+            # SQLite foreign keys are enabled per connection; the existing
+            # ON DELETE CASCADE removes indexed chunks in this same transaction.
+            remaining = c.execute("SELECT COUNT(*) n FROM rag_chunks WHERE doc_name=?", (safe,)).fetchone()["n"]
+            if remaining:
+                raise RuntimeError("Document chunks were not removed by the configured cascade")
+        self._invalidate_common_tokens()
+
+        self.audit.append(user=actor, action=f"Document deleted: {safe} ({chunks_removed} chunks removed)", component="Local RAG",
+                          risk="MEDIUM", decision="ALLOW", classification=doc["classification"],
+                          payload=f"rag:delete:{safe}:{chunks_removed}")
+
+        root = self.workspace.resolve()
+        candidate = self.workspace / safe
+        try:
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError):
+            resolved = None
+        if resolved is not None and root in resolved.parents and resolved != root:
+            try:
+                (candidate if candidate.is_symlink() else resolved).unlink(missing_ok=True)
+            except OSError:
+                raise ApiError(500, "workspace_cleanup_failed", "The document was removed from the index, but its workspace copy could not be removed") from None
+        return {"name": safe, "chunksRemoved": chunks_removed}
 
     def search(self, query: str, k: int = 5) -> list[dict]:
         q = (query or "").strip()

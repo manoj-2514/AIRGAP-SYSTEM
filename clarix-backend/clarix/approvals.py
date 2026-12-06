@@ -65,6 +65,13 @@ class Approvals:
         v = {"id": r["id"], "createdAt": r["created_at"], "requestedAt": r["created_at"], "risk": r["risk"], "classification": r["classification"], "action": r["action"],
              "tool": r["tool"], "resource": r["resource"], "requester": r["requester"], "status": r["status"], "expiresAt": r["expires_at"],
              "policyId": r["policy_id"], "reason": r["reason"] or "Reason was not recorded for this request."}
+        if r["pending_json"]:
+            try:
+                pending = json.loads(r["pending_json"])
+                if isinstance(pending, dict) and isinstance(pending.get("kind"), str):
+                    v["kind"] = pending["kind"]
+            except (TypeError, json.JSONDecodeError):
+                pass
         for k, col in (("resolvedAt", "resolved_at"), ("resolvedBy", "resolved_by"), ("note", "note"), ("result", "result")):
             if r[col]:
                 v[k] = r[col]
@@ -97,12 +104,14 @@ class Approvals:
         self.expire_stale()
         return self.db.one("SELECT COUNT(*) n FROM approvals WHERE status='PENDING'")["n"]
 
-    def resolve(self, aid: str, decision: str, operator: str, note: str | None = None, role: str = "operator") -> dict:
+    def resolve(self, aid: str, decision: str, operator: str, note: str | None = None, role: str = "operator",
+                skip_expire: bool = False) -> dict:
         if decision not in ("APPROVED", "DENIED"):
             raise ApiError(400, "bad_request", "decision must be APPROVED or DENIED")
         if not operator:
             raise ApiError(403, "forbidden", "An operator identity is required to resolve approvals")
-        self.expire_stale()
+        if not skip_expire:
+            self.expire_stale()
         row = self.db.one("SELECT * FROM approvals WHERE id=?", (aid,))
         if not row:
             raise not_found(f"Approval {aid} not found")

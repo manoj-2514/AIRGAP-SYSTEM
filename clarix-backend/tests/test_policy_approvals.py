@@ -68,8 +68,14 @@ class PolicyAndTools(Env):
         a = ActionContext(kind="rag_read", verb="READ", resource="fin.pdf", resource_class="CONFIDENTIAL")
         self.assertEqual(self.ctx.policy.evaluate(a).decision, "REQUIRE_APPROVAL")
         ap = self.ctx.approvals.create(action="read", tool="Local RAG", resource="fin.pdf", risk="HIGH", classification="CONFIDENTIAL", requester="agent", pending={"kind": "rag_read", "doc": "fin.pdf"})
+        self.assertEqual(ap["kind"], "rag_read")
         self.ctx.approvals.resolve(ap["id"], "APPROVED", "alice")
         self.assertEqual(self.ctx.policy.evaluate(a).decision, "ALLOW")
+
+    def test_approval_view_exposes_tool_kind(self):
+        ap = self.ctx.approvals.create(action="calc", tool="Calculator", resource="7*2", risk="MEDIUM", classification="PUBLIC", requester="agent",
+                                       pending={"kind": "tool", "tool": "calc", "input": "7*2"})
+        self.assertEqual(ap["kind"], "tool")
 
     def test_enforcement_counters_and_disabled_policy_is_skipped(self):
         self.run_tool("http", "http://x.y")
@@ -85,9 +91,13 @@ class PolicyAndTools(Env):
 
 class Approvals(Env):
     def shell(self): return self.ctx.runtime.invoke("shell", "uname -s", actor="agent")
+    def calculator(self):
+        self.ctx.tools.set_level("calc", "RESTRICTED")
+        return self.ctx.runtime.invoke("calc", "7 * 2", actor="agent")
 
     def test_missing_shell_binary_returns_error_and_audits_failed_execution(self):
-        request = self.shell()
+        with patch("clarix.tools.sandbox.platform.system", return_value="Linux"):
+            request = self.shell()
         with patch("clarix.tools.sandbox.platform.system", return_value="Linux"), \
              patch("clarix.tools.sandbox.subprocess.run", side_effect=FileNotFoundError("uname missing")):
             resolved = self.ctx.approvals.resolve(request.approval_id, "APPROVED", "alice", role="operator")
@@ -109,20 +119,20 @@ class Approvals(Env):
         self.assertEqual(self.ctx.db.one("SELECT executions FROM tools WHERE id='shell'")["executions"], 1)
 
     def test_deny_cancels_without_executing(self):
-        r = self.shell()
+        r = self.calculator()
         out = self.ctx.approvals.resolve(r.approval_id, "DENIED", "alice")
         self.assertEqual(out["status"], "DENIED"); self.assertNotIn("result", out)
-        self.assertEqual(self.ctx.db.one("SELECT executions FROM tools WHERE id='shell'")["executions"], 0)
+        self.assertEqual(self.ctx.db.one("SELECT executions FROM tools WHERE id='calc'")["executions"], 0)
 
     def test_double_resolution_conflicts(self):
-        r = self.shell()
+        r = self.calculator()
         self.ctx.approvals.resolve(r.approval_id, "DENIED", "alice")
         with self.assertRaises(Exception) as cm:
             self.ctx.approvals.resolve(r.approval_id, "APPROVED", "bob")
         self.assertEqual(cm.exception.status, 409)
 
     def test_expiry_auto_terminates(self):
-        r = self.shell()
+        r = self.calculator()
         self.ctx.db.x("UPDATE approvals SET expires_at=? WHERE id=?", (time.time() - 1, r.approval_id))
         self.assertEqual(self.ctx.approvals.pending_count(), 0)
         a = self.ctx.approvals.get(r.approval_id)
@@ -132,14 +142,14 @@ class Approvals(Env):
         self.assertEqual(cm.exception.status, 409)
 
     def test_approving_cannot_bypass_a_block_that_appeared_meanwhile(self):
-        r = self.shell()
-        self.ctx.tools.set_level("shell", "DISABLED")
+        r = self.calculator()
+        self.ctx.tools.set_level("calc", "DISABLED")
         out = self.ctx.approvals.resolve(r.approval_id, "APPROVED", "alice")
         self.assertTrue(out["result"].startswith("FAILED"))
-        self.assertEqual(self.ctx.db.one("SELECT executions FROM tools WHERE id='shell'")["executions"], 0)
+        self.assertEqual(self.ctx.db.one("SELECT executions FROM tools WHERE id='calc'")["executions"], 0)
 
     def test_requires_operator_and_valid_decision(self):
-        r = self.shell()
+        r = self.calculator()
         for dec, op in (("MAYBE", "a"), ("APPROVED", "")):
             with self.assertRaises(Exception):
                 self.ctx.approvals.resolve(r.approval_id, dec, op)

@@ -13,7 +13,7 @@ def outbound_connections() -> list[dict] | None:
     """Established / connecting sockets to non-loopback peers. None if the OS denies enumeration."""
     try:
         conns = psutil.net_connections(kind="inet")
-    except (psutil.AccessDenied, PermissionError, OSError):
+    except (psutil.AccessDenied, PermissionError, OSError, RuntimeError):
         return None
     out = []
     for c in conns:

@@ -1,9 +1,14 @@
 import io
 import json
 import time
+from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
-from clarix.rag.commands import parse, verify_citations
+from clarix.llm.ollama import SHORTENED_NOTE, OllamaUnavailable
+from clarix.rag.commands import RAG_SYSTEM, _extractive_answer, _move_leading_citations, _snippet, parse, verify_citations
+from clarix.rag.embedder import HASH_MODEL, hash_embed
+from clarix.security.taint import TaintContext
 from tests.helpers import Env
 from tests.test_rag_agent import FIN_TXT, POLICY_TXT, docx
 
@@ -61,10 +66,27 @@ class Citations(unittest.TestCase):
         self.assertEqual(verify_citations("Policies run before tools in the backend [1, 2].", self.S)["cited"], [1, 2])
         self.assertEqual(verify_citations("Nothing cited anywhere in this answer text.", self.S)["cited"], [])
 
+    def test_leading_citations_move_to_sentence_end_without_changing_numbers(self):
+        answer = "[2][1] The frontend renders dashboard modules. [1] The backend enforces policies before tools run."
+        validated = verify_citations(answer, self.S)
+        self.assertEqual(validated["cited"], [2, 1])
+        self.assertEqual(_move_leading_citations(validated["text"]),
+                         "The frontend renders dashboard modules [2][1]. The backend enforces policies before tools run [1].")
+
+    def test_extractive_answer_does_not_emit_fewer_than_five_words(self):
+        answer, cited = _extractive_answer("alpha beta", [{"n": 1, "score": 0.8, "_text": "Alpha beta."}])
+        self.assertEqual((answer, cited), ("", []))
+
 
 class Commands(Env):
     def chat(self, text, actor="alice", session="sess-0001", model="llama3"):
         return self.ctx.agent.chat(text, model, actor, session)
+
+    def ask_with_answers(self, question, answers, session="sess-0001", actor="alice"):
+        with patch.object(self.ctx.ollama, "pick_chat_model", return_value=("llama3:latest", None)), \
+             patch.object(self.ctx.rag_commands, "_llm", side_effect=answers) as model:
+            message = self.chat("/rag ask " + question, session=session, actor=actor)
+        return message, model
 
     def seed(self):
         self.ctx.rag.ingest("security_policy.txt", POLICY_TXT, "INTERNAL", "alice")
@@ -73,13 +95,34 @@ class Commands(Env):
     # ---- list
     def test_list_empty_and_populated(self):
         self.assertIn("No documents are indexed", self.chat("/rag list")["text"])
-        self.seed()
-        self.ctx.rag.ingest("finance.txt", FIN_TXT, "CONFIDENTIAL", "alice")
-        m = self.chat("/rag list")
+        with patch.object(self.ctx.rag.embedder, "embed_documents",
+                          side_effect=lambda texts: ([hash_embed(text) for text in texts], "nomic-embed-text")):
+            self.seed()
+            self.ctx.rag.ingest("finance.txt", FIN_TXT, "CONFIDENTIAL", "alice")
+        with patch.object(self.ctx.rag.embedder.client, "resolve_model", return_value="nomic-embed-text:latest"):
+            m = self.chat("/rag list")
         self.assertIn("3 document(s)", m["text"]); self.assertIn("security_policy.txt", m["text"])
         self.assertIn("finance.txt · CONFIDENTIAL", m["text"]); self.assertIn("access: needs approval", m["text"])
+        self.assertIn("Search mode: semantic (nomic-embed-text)", m["text"])
         self.assertEqual((m["meta"]["command"], m["meta"]["decision"]), ("rag list", "ALLOW"))
         self.assertEqual(self.fake.chat_calls(), [])  # list never touches the model
+
+    def test_list_reports_keyword_fallback_and_reupload_when_semantic_model_is_available(self):
+        with patch.object(self.ctx.rag.embedder, "embed_documents",
+                          side_effect=lambda texts: ([hash_embed(text) for text in texts], HASH_MODEL)):
+            self.ctx.rag.ingest("fallback.txt", POLICY_TXT, "PUBLIC", "alice")
+        with patch.object(self.ctx.rag.embedder.client, "resolve_model", return_value="nomic-embed-text:latest"):
+            text = self.chat("/rag list")["text"]
+        self.assertIn("Search mode: keyword fallback", text)
+        self.assertIn("Re-upload these documents to index them semantically: fallback.txt", text)
+
+    def test_list_reports_fallback_model_not_installed(self):
+        with patch.object(self.ctx.rag.embedder, "embed_documents",
+                          side_effect=lambda texts: ([hash_embed(text) for text in texts], HASH_MODEL)):
+            self.ctx.rag.ingest("fallback.txt", POLICY_TXT, "PUBLIC", "alice")
+        with patch.object(self.ctx.rag.embedder.client, "resolve_model", side_effect=OllamaUnavailable("offline")):
+            text = self.chat("/rag list")["text"]
+        self.assertIn("Search mode: keyword fallback - semantic model not installed", text)
 
     def test_help_and_unknown_and_missing_args(self):
         for t, needle in (("/rag", "Commands:"), ("/rag help", "/rag ask"), ("/frobnicate", "Unknown command"), ("/rag nope", "Unknown /rag command"),
@@ -102,43 +145,92 @@ class Commands(Env):
         self.seed()
         self.assertIn("No passages", self.chat("/rag search zebra giraffe savannah migration")["text"])
 
+    def test_retrieve_reports_irrelevant_candidate_count_from_gate(self):
+        gated = {"chunks": [], "withheld": {}, "approvals": [], "quarantined": 0, "best": 0.0, "irrelevant": 2}
+        with patch.object(self.ctx.rag_gate, "retrieve", return_value=gated):
+            chunks, result, reasons = self.ctx.rag_commands._retrieve("query", "alice", TaintContext(), 5, [])
+        self.assertEqual((chunks, result), ([], gated))
+        self.assertTrue(any("2 passage(s)" in reason for reason in reasons))
+
+    def test_search_snippet_centres_on_matching_sentence_after_first_window(self):
+        passage = ("General background appears in this opening sentence. " * 14
+                   + "The encrypted archive key rotation schedule changes every Friday. "
+                   + "Additional administrative notes follow after this relevant detail. " * 14)
+        snippet = _snippet(passage, "archive key rotation schedule")
+        self.assertIn("encrypted archive key rotation schedule changes every Friday", snippet)
+        self.assertTrue(snippet.startswith("..."))
+        self.assertTrue(snippet.endswith("..."))
+
+    def test_sources_after_document_deletion_reports_missing_source_without_crashing(self):
+        with patch.object(self.ctx.rag.embedder, "embed_documents",
+                          side_effect=lambda texts: ([hash_embed(text) for text in texts], HASH_MODEL)):
+            self.ctx.rag.ingest("source.txt", b"Aurora lighthouse protocol marks the local passage.", "PUBLIC", "alice")
+        searched = self.chat("/rag search aurora lighthouse protocol")
+        self.assertIn("source.txt", searched["text"])
+        self.ctx.rag.delete("source.txt", "alice")
+        sources = self.chat("/rag sources")
+        self.assertIn("source.txt", sources["text"])
+        self.assertIn("document no longer indexed", sources["text"])
+
     # ---- ask
     def test_ask_cites_and_lists_sources(self):
         self.seed()
         self.fake.chat_script = ["The AI Harness enforces socket-level isolation [1]."]
         m = self.chat("/rag ask What does the air-gap mandate require?")
-        self.assertIn("socket-level isolation [1]", m["text"]); self.assertIn("Sources used:", m["text"])
-        self.assertIn("[1] security_policy.txt, section", m["text"])
+        self.assertIn("socket-level isolation [1]", m["text"])
+        self.assertIn("Source: security_policy.txt · section", m["text"])
         self.assertTrue(m["meta"]["sources"][0]["cited"]); self.assertEqual(m["meta"]["attribution"]["cited"], 1)
         sent = self.fake.chat_calls()[0][1]
         self.assertEqual(sent["messages"][0]["role"], "system"); self.assertIn("ONLY the numbered sources", sent["messages"][0]["content"])
         self.assertIn('<source id="1" doc="', sent["messages"][1]["content"]); self.assertIs(sent["think"], False)
 
+    def test_ask_formats_cited_sources_as_one_plain_line_each(self):
+        self.seed()
+        message, _ = self.ask_with_answers("air-gap mandate socket isolation", ["The AI Harness enforces socket-level isolation [1]."])
+        self.assertIn("\n\nSource: security_policy.txt · section", message["text"])
+        self.assertNotIn("Sources used:", message["text"])
+        self.assertNotIn("Also retrieved, not cited", message["text"])
+
     @unittest.skipUnless(HAVE_PDF, "needs reportlab + pypdf")
     def test_ask_reports_real_pdf_page_numbers(self):
+        # This test checks PDF page locators, not the production relative relevance cut.
+        # The fake hash embedder scores page 2 at 0.283 versus page 1 at 0.382, so
+        # the default 0.8 cut correctly excludes page 2. Lower the test-only cut
+        # enough to exercise citations from both pages.
+        self.ctx.settings = replace(self.ctx.settings, rag_relative_cut=0.7)
         d = self.ctx.rag.ingest("architecture.pdf", make_pdf([ARCH_P1, ARCH_P2]), "INTERNAL", "alice")
         self.assertEqual(d["pages"], 2)
         self.fake.chat_script = ["The backend enforces policies before any tool runs [1]. The frontend renders dashboard modules [2]."]
         m = self.chat("/rag ask Explain the project architecture: backend policies and frontend dashboard")
         locs = {s["doc"] + ":" + s["locator"] for s in m["meta"]["sources"]}
         self.assertTrue({"architecture.pdf:p. 1", "architecture.pdf:p. 2"} <= locs, locs)
-        self.assertIn("architecture.pdf, p.", m["text"])
+        self.assertIn("Source: architecture.pdf · p.", m["text"])
         self.assertTrue(all(isinstance(s["page"], int) for s in m["meta"]["sources"]))
 
     def test_ask_abstains_without_calling_the_model_when_nothing_relevant(self):
         self.seed()
-        m = self.chat("/rag ask zebra giraffe savannah migration patterns")
-        self.assertIn("Insufficient evidence", m["text"]); self.assertEqual(self.fake.chat_calls(), [])
+        with patch.object(self.ctx.ollama, "version", return_value="0.4.fake"):
+            m = self.chat("/rag ask zebra giraffe savannah migration patterns")
+        self.assertEqual(m["text"], "I could not find this in your uploaded documents."); self.assertEqual(self.fake.chat_calls(), [])
         m = self.chat("/rag ask anything", session="sess-0002")  # still fine; and with an EMPTY index:
         self.ctx.db.x("DELETE FROM rag_documents")
-        m = self.chat("/rag ask what is the policy")
-        self.assertIn("Insufficient evidence", m["text"]); self.assertEqual(self.fake.chat_calls(), [])
+        with patch.object(self.ctx.ollama, "version", return_value="0.4.fake"):
+            m = self.chat("/rag ask what is the policy")
+        self.assertEqual(m["text"], "I could not find this in your uploaded documents."); self.assertEqual(self.fake.chat_calls(), [])
+
+    def test_insufficient_evidence_names_withheld_documents_without_passage_list(self):
+        self.ctx.rag.ingest("private-finance.txt", FIN_TXT, "CONFIDENTIAL", "alice")
+        with patch.object(self.ctx.ollama, "version", return_value="0.4.fake"):
+            message = self.chat("/rag ask Where are the payroll totals held in the finance vault?")
+        self.assertIn("I could not find this in your uploaded documents.", message["text"])
+        self.assertIn("Documents that might help need approval: private-finance.txt.", message["text"])
+        self.assertIn("Approve them on the Human Approval page", message["text"])
+        self.assertNotIn("Closest passages", message["text"])
 
     def test_ask_model_declares_insufficient_evidence(self):
         self.seed()
-        self.fake.chat_script = ["INSUFFICIENT_EVIDENCE The sources never mention budgets."]
-        m = self.chat("/rag ask What is the air-gap mandate budget?")
-        self.assertIn("Insufficient evidence in your documents: The sources never mention budgets.", m["text"])
+        m, _ = self.ask_with_answers("What is the air-gap mandate budget?", ["INSUFFICIENT_EVIDENCE The sources never mention budgets."])
+        self.assertEqual(m["text"], "I could not find this in your uploaded documents.")
         self.assertFalse(any(s["cited"] for s in m["meta"]["sources"])); self.assertNotIn("Sources used", m["text"])
 
     def test_ask_removes_invented_citations_and_flags_uncited_sentences(self):
@@ -167,12 +259,29 @@ class Commands(Env):
         self.assertIn("isolation on every interface [1]", m["text"])  # ...but the better first answer was kept
         self.assertTrue(m["meta"]["sources"][0]["cited"]); self.assertIn("carry no citation", " ".join(m["meta"]["reasons"]))
 
-    def test_ask_with_no_citations_even_after_retry_is_labelled_unverified(self):
+    def test_ask_with_no_citations_even_after_retry_uses_extractive_answer(self):
         self.seed()
-        self.fake.chat_script = ["The AI Harness enforces socket-level isolation.", "It enforces isolation on every network interface."]
-        m = self.chat("/rag ask air-gap mandate socket isolation")
-        self.assertIn("NOT verified", " ".join(m["meta"]["reasons"])); self.assertIn("Closest passages retrieved (not used as citations)", m["text"])
-        self.assertFalse(any(s["cited"] for s in m["meta"]["sources"]))
+        m, llm = self.ask_with_answers("air-gap mandate socket isolation", ["The AI Harness enforces socket-level isolation.", "It enforces isolation on every network interface."])
+        self.assertEqual(llm.call_count, 2)
+        self.assertEqual(m["meta"]["attribution"]["method"], "extractive")
+        self.assertIn("The local model did not produce a usable answer", " ".join(m["meta"]["reasons"]))
+        self.assertIn("[1]", m["text"]); self.assertNotIn("Closest passages", m["text"])
+        self.assertTrue(any(s["cited"] for s in m["meta"]["sources"]))
+
+    def test_empty_model_answer_falls_back_to_cited_extractive_text(self):
+        self.seed()
+        message, llm = self.ask_with_answers("air-gap mandate socket isolation", ["", ""])
+        self.assertEqual(llm.call_count, 2)
+        self.assertEqual(message["meta"]["attribution"]["method"], "extractive")
+        self.assertGreaterEqual(len(message["text"].split("\n\nSource:")[0].split()), 5)
+        self.assertIn("[1]", message["text"])
+
+    def test_marker_only_model_answer_falls_back_to_cited_extractive_text(self):
+        self.seed()
+        message, llm = self.ask_with_answers("air-gap mandate socket isolation", ["[1]", "[1]"])
+        self.assertEqual(llm.call_count, 2)
+        self.assertEqual(message["meta"]["attribution"]["method"], "extractive")
+        self.assertIn("[1]", message["text"])
 
     def test_ask_ignores_tool_calls_thinking_and_redacts_secrets(self):
         self.seed()
@@ -207,13 +316,96 @@ class Commands(Env):
         self.assertIn("4.2 million", json.dumps(self.fake.chat_calls()[0][1]["messages"]))
         self.assertIn("approved until", self.chat("/rag list")["text"])
 
+    def test_allowed_passages_answered_with_note_when_other_relevant_document_is_withheld(self):
+        chunk = {"doc": "public-guide.txt", "page": 1, "locator": "section 1/1", "paginated": False, "classification": "PUBLIC", "score": 0.8,
+                 "text": "The policy engine checks every local tool before execution."}
+        gated = {"chunks": [chunk], "withheld": {"private-guide.txt": "AP-0001"}, "approvals": ["AP-0001"],
+                 "quarantined": 0, "irrelevant": 0, "best": 0.8}
+        with patch.object(self.ctx.rag_gate, "retrieve", return_value=gated), \
+             patch.object(self.ctx.ollama, "pick_chat_model", return_value=("llama3:latest", None)), \
+             patch.object(self.ctx.rag_commands, "_llm", return_value="The policy engine checks each local tool before execution [1]."):
+            reply = self.chat("/rag ask What does the policy engine check?")
+        self.assertEqual(reply["meta"]["decision"], "REQUIRE_APPROVAL")
+        self.assertTrue(reply["meta"]["partialAnswer"])
+        self.assertIn("The policy engine checks each local tool", reply["text"])
+        self.assertIn("private-guide.txt", reply["text"])
+        self.assertEqual([s["doc"] for s in reply["meta"]["sources"]], ["public-guide.txt"])
+
+    def test_slow_first_answer_skips_citation_retry_and_uses_extractive_fallback(self):
+        self.seed()
+        self.ctx.settings = replace(self.settings, chat_timeout_s=2.0)
+        values = iter([0.0, 0.0, 0.001, 1.0, 2.2, 2.2, 2.2, 3.0])
+        with patch("clarix.rag.commands.time.perf_counter", side_effect=lambda: next(values)), \
+             patch.object(self.ctx.ollama, "pick_chat_model", return_value=("llama3:latest", None)), \
+             patch.object(self.ctx.rag_commands, "_llm", return_value="No citation in this invalid model answer.") as llm:
+            reply = self.chat("/rag ask Explain the air-gap mandate and socket isolation")
+        self.assertEqual(llm.call_count, 1)
+        self.assertEqual(reply["meta"]["attribution"]["method"], "extractive")
+
+    def test_rag_chat_request_uses_configured_generation_options(self):
+        self.ctx.settings = replace(self.settings, keep_alive="22m", num_ctx=6144, rag_num_predict=275)
+        self.ctx.ollama.keep_alive = self.ctx.settings.keep_alive
+        self.ctx.ollama.num_ctx = self.ctx.settings.num_ctx
+        requests = []
+        def fake_request(method, path, body=None, timeout=10):
+            requests.append((path, body))
+            return {"message": {"role": "assistant", "content": "Test answer."}}
+        with patch.object(self.ctx.ollama, "_req", side_effect=fake_request):
+            self.ctx.rag_commands._llm("llama3:latest", [{"role": "user", "content": "test"}])
+        body = next(body for path, body in requests if path == "/api/chat")
+        self.assertEqual(body["keep_alive"], "22m")
+        self.assertEqual(body["options"]["num_ctx"], 6144)
+        self.assertEqual(body["options"]["num_predict"], 275)
+        self.assertIn("at most 5 sentences", RAG_SYSTEM)
+
+    def test_debug_reasons_do_not_expose_ignored_document_name_unless_enabled(self):
+        gated = {"chunks": [], "withheld": {}, "approvals": [], "quarantined": 0, "irrelevant": 1, "best": 0.8}
+        def retrieve(*args, **kwargs):
+            result = dict(gated)
+            if self.ctx.settings.rag_debug:
+                result["debug_reasons"] = ["Best ignored passage: ignored-private.txt score 0.31"]
+            return result
+        with patch.object(self.ctx.rag_gate, "retrieve", side_effect=retrieve):
+            normal = self.chat("/rag search unrelated question")
+        self.assertNotIn("ignored-private.txt", json.dumps(normal["meta"]))
+        self.ctx.settings = replace(self.settings, rag_debug=True)
+        with patch.object(self.ctx.rag_gate, "retrieve", side_effect=retrieve):
+            debug = self.chat("/rag search unrelated question")
+        self.assertIn("Best ignored passage: ignored-private.txt score 0.31", debug["meta"]["reasons"])
+
+    def test_embedding_request_carries_keep_alive(self):
+        requests = []
+        def fake_request(method, path, body=None, timeout=10):
+            requests.append((path, body))
+            return {"embeddings": [[1.0, 0.0]]}
+        with patch.object(self.ctx.ollama, "_req", side_effect=fake_request):
+            self.ctx.ollama.embed("nomic-embed-text:latest", ["small test text"])
+        body = next(body for path, body in requests if path == "/api/embed")
+        self.assertEqual(body["keep_alive"], "30m")
+
+    def test_truncated_rag_answer_keeps_complete_sentence_and_shortened_note(self):
+        chunk = {"doc": "guide.txt", "page": 1, "paginated": False, "locator": "section 1/1", "classification": "PUBLIC",
+                 "score": 0.9, "text": "The policy engine checks local tool requests before execution."}
+        gate = {"chunks": [chunk], "withheld": {}, "approvals": [], "quarantined": 0, "irrelevant": 0, "best": 0.9}
+        response = {"message": {"content": "The policy engine checks local tool requests before execution [1]. This trailing clause is unfinished"},
+                    "done_reason": "length", "eval_count": 350}
+        with patch.object(self.ctx.rag_gate, "retrieve", return_value=gate), \
+             patch.object(self.ctx.ollama, "pick_chat_model", return_value=("llama3:latest", None)), \
+             patch.object(self.ctx.ollama, "chat", return_value=response):
+            reply = self.chat("/rag ask What does the policy engine check?")
+        self.assertIn("The policy engine checks local tool requests before execution [1].", reply["text"])
+        self.assertNotIn("This trailing clause", reply["text"])
+        self.assertTrue(reply["text"].endswith(SHORTENED_NOTE))
+
     def test_irrelevant_passages_are_not_sent_to_the_model_when_the_relevant_one_is_withheld(self):
         self.seed()  # INTERNAL, unrelated to payroll
         self.ctx.rag.ingest("finance.txt", FIN_TXT, "CONFIDENTIAL", "alice")
         self.fake.chat_script = ["SHOULD NOT BE USED [1]."]
         m = self.chat("/rag ask Where are the payroll totals held in the finance vault?")
         self.assertEqual(self.fake.chat_calls(), [])  # nothing relevant and allowed: abstain, do not ask the model
-        self.assertIn("Insufficient evidence", m["text"]); self.assertEqual(m["meta"]["decision"], "REQUIRE_APPROVAL")
+        self.assertIn("I could not find this in your uploaded documents.", m["text"])
+        self.assertIn("Documents that might help need approval: finance.txt.", m["text"])
+        self.assertEqual(m["meta"]["decision"], "REQUIRE_APPROVAL")
         self.assertEqual(m["meta"]["sources"], [])
         self.assertIn("Withheld pending operator approval", " ".join(m["meta"]["reasons"])); self.assertNotIn("Notes:", m["text"])
 
@@ -237,7 +429,10 @@ class Commands(Env):
         self.seed()
         self.fake.stop()
         m = self.chat("/rag ask air-gap mandate socket isolation")
-        self.assertIn("could not answer", m["text"]); self.assertIn("security_policy.txt", m["text"]); self.assertTrue(m["meta"]["sources"])
+        self.assertEqual(m["meta"]["attribution"]["method"], "extractive")
+        self.assertIn("Source: security_policy.txt", m["text"])
+        self.assertIn("[1]", m["text"])
+        self.assertTrue(m["meta"]["sources"])
         self.fake = type(self.fake)()
 
     def test_embedding_model_down_is_reported_not_mistaken_for_no_results(self):
@@ -247,11 +442,13 @@ class Commands(Env):
             self.assertIn("embedding model is not reachable", self.chat(f"/rag {cmd} air-gap mandate")["text"])
         self.fake = type(self.fake)()
 
-    def test_short_correctly_cited_answer_is_kept_and_not_retried(self):
+    def test_short_correctly_cited_answer_is_replaced_by_extractive_answer(self):
         self.seed()
-        self.fake.chat_script = ["Isolation is enforced [1].", "UNUSED second reply without any citation"]
-        m = self.chat("/rag ask air-gap mandate socket isolation")
-        self.assertEqual(len(self.fake.chat_calls()), 1); self.assertIn("Isolation is enforced [1].", m["text"]); self.assertTrue(m["meta"]["sources"][0]["cited"])
+        m, llm = self.ask_with_answers("air-gap mandate socket isolation", ["Isolation is enforced [1].", "UNUSED second reply without any citation"])
+        self.assertEqual(llm.call_count, 2)
+        self.assertEqual(m["meta"]["attribution"]["method"], "extractive")
+        self.assertNotIn("Isolation is enforced [1].", m["text"])
+        self.assertTrue(m["meta"]["sources"][0]["cited"])
 
     def test_qwen3_only_install_works_for_ask(self):
         self.fake.models = [{"name": "qwen3:4b", "size": 2_600_000_000, "details": {"parameter_size": "4.0B"}}, {"name": "nomic-embed-text:latest", "size": 1, "details": {}}]
@@ -263,13 +460,12 @@ class Commands(Env):
     def test_sources_follow_the_last_answer_per_session_and_operator(self):
         self.seed()
         self.assertIn("No sources yet", self.chat("/rag sources")["text"])
-        self.fake.chat_script = ["Isolation is enforced [1]."]
-        self.chat("/rag ask air-gap mandate socket isolation", session="sess-A")
+        _, model = self.ask_with_answers("air-gap mandate socket isolation", ["The local harness enforces isolation before every tool call [1]."], session="sess-A")
         m = self.chat("/rag sources", session="sess-A")
         self.assertIn("Sources from your last /rag ask", m["text"]); self.assertIn("cited", m["text"]); self.assertEqual(m["meta"]["command"], "rag sources")
         self.assertIn("No sources yet", self.chat("/rag sources", session="sess-B")["text"])
         self.assertIn("No sources yet", self.chat("/rag sources", actor="mallory", session="sess-A")["text"])  # same id, different operator
-        self.assertEqual(len(self.fake.chat_calls()), 1)
+        self.assertEqual(model.call_count, 1)
 
     def test_sources_recheck_access_and_hide_passages_that_are_no_longer_allowed(self):
         self.seed()
@@ -304,7 +500,7 @@ class Commands(Env):
             socket.create_connection(("example.com", 443), timeout=1)
 
     def test_normal_chat_is_unaffected_and_paths_are_not_commands(self):
-        m = self.chat("/etc/hosts: what is this file?")  # a path, not a command: goes through the normal pipeline
+        m = self.chat("/tmp/hosts: what is this file?")  # a non-sensitive path, not a command: goes through the normal pipeline
         self.assertNotIn("Unknown command", m["text"]); self.assertEqual(len(self.fake.chat_calls()), 1)
         self.assertTrue(self.chat("hello there friend", session=None)["text"].startswith("OK:"))
 

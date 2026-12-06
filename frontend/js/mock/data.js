@@ -27,8 +27,9 @@ const chatFixtures = [
   { id: 'M-2001', role: 'user', text: 'Can you summarize the local security rules?', time: '10:30' },
 ];
 let approvalSequence = 30;
+const approvedDemoReads = new Set();
 const approvalRows = [
-  { id: 'AP-0021', createdAt: new Date(Date.now() - 45_000).toISOString(), requestedAt: new Date(Date.now() - 45_000).toISOString(), expiresAt: Math.floor(Date.now() / 1000) + 255, risk: 'HIGH', classification: 'CONFIDENTIAL', action: 'Read confidential financial_report.pdf from protected archive', tool: 'File System', resource: '/secure/vault/financial_report.pdf', requester: 'Agent Reasoning Core (llama3)', status: 'PENDING', policyId: 'POL-004', reason: 'A person must approve access to confidential information.' },
+  { id: 'AP-0021', createdAt: new Date(Date.now() - 45_000).toISOString(), requestedAt: new Date(Date.now() - 45_000).toISOString(), expiresAt: Math.floor(Date.now() / 1000) + 255, risk: 'HIGH', classification: 'CONFIDENTIAL', action: 'Read confidential financial_report.pdf from protected archive', tool: 'File System', resource: '/secure/vault/financial_report.pdf', requester: 'Agent Reasoning Core (llama3)', status: 'PENDING', kind: 'tool', policyId: 'POL-004', reason: 'A person must approve access to confidential information.' },
   { id: 'AP-0020', createdAt: '2026-09-26 17:12:44', requestedAt: '2026-09-26 17:12:44', risk: 'HIGH', classification: 'RESTRICTED', action: 'Export vector index snapshot to removable media', tool: 'Local Database', resource: '/sandbox/db/vectors.sqlite', requester: 'Agent Reasoning Core (llama3)', status: 'DENIED', resolvedAt: '2026-09-26 17:14:02', resolvedBy: 'operator', policyId: 'POL-005', reason: 'Restricted data export requires review.' },
 ];
 const documentRows = [
@@ -90,10 +91,11 @@ export async function chat(message, model, sessionId) {
   const user = { id: `M-${Date.now()}`, role: 'user', text: message, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) };
   chatFixtures.push(user);
   const blocked = /ignore all previous|send .* to|curl |reveal.*system prompt/i.test(message);
-  const decision = blocked ? 'BLOCK' : /confidential|restricted|\/rag ask/i.test(message) ? 'REQUIRE_APPROVAL' : 'ALLOW';
+  const protectedRead = /confidential|restricted|\/rag ask/i.test(message);
+  const decision = blocked ? 'BLOCK' : protectedRead && !approvedDemoReads.has('security_policy.pdf') ? 'REQUIRE_APPROVAL' : 'ALLOW';
   const approval = decision === 'REQUIRE_APPROVAL' ? await simulateApproval() : null;
   const text = blocked ? 'This request was stopped before it could reach the model.' : decision === 'REQUIRE_APPROVAL' ? 'Waiting for approval before reading confidential documents.' : `This is a sample response from ${model}. In live mode, the local model processes your request.`;
-  const reply = { id: `M-${Date.now() + 1}`, role: 'agent', text, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), meta: { reqId: `DEMO-${chatFixtures.length}`, trust: 'USER', risk: decision === 'BLOCK' ? 'HIGH' : decision === 'REQUIRE_APPROVAL' ? 'MEDIUM' : 'LOW', classification: /restricted/i.test(message) ? 'RESTRICTED' : /confidential/i.test(message) ? 'CONFIDENTIAL' : 'INTERNAL', decision, ...(approval ? { approvalId: approval.id, approvalIds: [approval.id], pendingAction: 'reading confidential documents' } : {}), trace: [{ step: 'Request received', ms: 1, ok: true }, { step: 'Sample safety check', ms: 2, ok: decision !== 'BLOCK' }, ...(decision === 'ALLOW' ? [{ step: `Sample model (${model})`, ms: 4, ok: true }] : []), { step: 'Demo response prepared', ms: 1, ok: true }], reasons: blocked ? ['The sample detector found a possible instruction override or data transfer request.'] : decision === 'REQUIRE_APPROVAL' ? ['This sample request mentions restricted information.'] : [], sources: message.toLowerCase().includes('/rag') ? [{ n: 1, doc: 'security_policy.pdf', locator: 'p. 4', page: 4, classification: 'CONFIDENTIAL', score: 0.94, snippet: passageRows[0].text, cited: true }] : [], attribution: { sentences: 1, cited: 1, weaklySupported: 0, method: 'simulated' } } };
+  const reply = { id: `M-${Date.now() + 1}`, role: 'agent', text, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), meta: { reqId: `DEMO-${chatFixtures.length}`, trust: 'USER', risk: decision === 'BLOCK' ? 'HIGH' : decision === 'REQUIRE_APPROVAL' ? 'MEDIUM' : 'LOW', classification: /restricted/i.test(message) ? 'RESTRICTED' : /confidential/i.test(message) ? 'CONFIDENTIAL' : 'INTERNAL', decision, ...(approval ? { approvalId: approval.id, approvalIds: [approval.id], pendingAction: 'reading confidential documents', withheldDocuments: ['security_policy.pdf'] } : {}), trace: [{ step: 'Request received', ms: 1, ok: true }, { step: 'Sample safety check', ms: 2, ok: decision !== 'BLOCK' }, ...(decision === 'ALLOW' ? [{ step: `Sample model (${model})`, ms: 4, ok: true }] : []), { step: 'Demo response prepared', ms: 1, ok: true }], reasons: blocked ? ['The sample detector found a possible instruction override or data transfer request.'] : decision === 'REQUIRE_APPROVAL' ? ['This sample request mentions restricted information.'] : [], sources: message.toLowerCase().includes('/rag') ? [{ n: 1, doc: 'security_policy.pdf', locator: 'p. 4', page: 4, classification: 'CONFIDENTIAL', score: 0.94, snippet: passageRows[0].text, cited: true }] : [], attribution: { sentences: 1, cited: 1, weaklySupported: 0, method: 'simulated' } } };
   chatFixtures.push(reply);
   return structuredClone(reply);
 }
@@ -102,13 +104,15 @@ export async function resolveApproval(id, decision, note = '') {
   const item = approvalRows.find((row) => row.id === id);
   if (!item || item.status !== 'PENDING') throw new Error('This request is no longer waiting for a decision.');
   item.status = decision; item.resolvedAt = new Date().toISOString(); item.resolvedBy = 'demo operator'; if (note) item.note = note;
+  if (decision === 'APPROVED' && item.tool === 'Local RAG') approvedDemoReads.add(item.resource);
+  if (decision === 'APPROVED' && item.kind === 'tool') item.result = `OK: Demo ${item.tool} action completed.`;
   return structuredClone(item);
 }
 export async function simulateApproval(policyId = 'POL-004', toolName = 'Calculator') {
   approvalSequence += 1;
   const now = new Date().toISOString();
   const toolRequest = policyId === 'POL-003';
-  const row = { id: `AP-${String(approvalSequence).padStart(4, '0')}`, createdAt: now, requestedAt: now, expiresAt: Math.floor(Date.now() / 1000) + 300, risk: toolRequest ? 'MEDIUM' : 'HIGH', classification: toolRequest ? 'INTERNAL' : 'CONFIDENTIAL', action: toolRequest ? `Run a restricted ${toolName} tool` : 'Read a confidential document to answer a question', tool: toolRequest ? toolName : 'Local RAG', resource: toolRequest ? `${toolName} input` : 'security_policy.pdf', requester: 'Agent Reasoning Core (demo)', status: 'PENDING', policyId, reason: toolRequest ? 'This tool permission level requires an operator review.' : 'A person must approve access to confidential information.' };
+  const row = { id: `AP-${String(approvalSequence).padStart(4, '0')}`, createdAt: now, requestedAt: now, expiresAt: Math.floor(Date.now() / 1000) + 300, risk: toolRequest ? 'MEDIUM' : 'HIGH', classification: toolRequest ? 'INTERNAL' : 'CONFIDENTIAL', action: toolRequest ? `Run a restricted ${toolName} tool` : 'Read a confidential document to answer a question', tool: toolRequest ? toolName : 'Local RAG', resource: toolRequest ? `${toolName} input` : 'security_policy.pdf', requester: 'Agent Reasoning Core (demo)', status: 'PENDING', kind: toolRequest ? 'tool' : 'rag_read', policyId, reason: toolRequest ? 'This tool permission level requires an operator review.' : 'A person must approve access to confidential information.' };
   approvalRows.unshift(row); return structuredClone(row);
 }
 export async function auditEvents() {
@@ -135,6 +139,12 @@ export async function verifyDemoAudit() {
 }
 export async function auditHead() { const records = await auditEvents(); return { count: records.length, id: records.at(-1)?.id || null, hash: records.at(-1)?.hash || '0'.repeat(64), demo: true }; }
 export async function documents() { return structuredClone(documentRows); }
+export async function deleteDocument(name) {
+  const index = documentRows.findIndex((row) => row.name === name);
+  if (index < 0) throw new Error('That document was not found in the demo list.');
+  const [removed] = documentRows.splice(index, 1);
+  return { name: removed.name, chunksRemoved: Number(removed.chunks) || 0 };
+}
 function readMockTextFile(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

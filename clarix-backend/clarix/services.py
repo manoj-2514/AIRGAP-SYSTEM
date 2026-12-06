@@ -2,6 +2,8 @@
 frontend's TypeScript types (camelCase)."""
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import threading
 import time
@@ -16,6 +18,10 @@ from .tools.registry import LEVELS, TOOLS
 from .util import clock, utcstamp
 
 _HOST = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$|^(\d{1,3}\.){3}\d{1,3}$", re.I)
+_CHECKPOINT_MAX_BYTES = 4096
+_CHECKPOINT_FAILURE_COOLDOWN = 300
+_checkpoint_failure_lock = threading.Lock()
+_checkpoint_failure_seen: dict[tuple[str, str, str], float] = {}
 
 
 def _str(body: dict, key: str, maxlen: int, required: bool = True) -> str:
@@ -231,6 +237,10 @@ def rag_documents(ctx, req):
     return ctx.rag.documents()
 
 
+def rag_delete(ctx, req):
+    return ctx.rag.delete(req.params["name"], req.operator)
+
+
 def rag_ingest(ctx, req):
     if req.files:
         fname, data = next(iter(req.files.values()))
@@ -247,7 +257,16 @@ def rag_ingest(ctx, req):
 def rag_query(ctx, req):
     q = _str(req.json(), "q", 2000)
     try:
-        return ctx.rag.search(q, k=5)
+        # The document-search endpoint must use the same classification gate as
+        # chat; RagStore.search is deliberately a low-level, ungated index lookup.
+        result = ctx.rag_gate.retrieve(q, TaintContext(), req.operator, k=5)
+        return {
+            "passages": result["chunks"],
+            "withheld": [
+                {"doc": doc, "approvalId": approval_id}
+                for doc, approval_id in result["withheld"].items()
+            ],
+        }
     except (OllamaUnavailable, OllamaError) as e:
         raise unavailable(f"Embedding model unavailable: {e}", "embedding_unavailable") from None
 
@@ -275,7 +294,9 @@ def _context_len(ctx, name: str) -> int:
 
 def ollama_status(ctx, req):
     m = ctx.metrics
-    base = {"online": False, "version": "unreachable", "accel": "n/a", "speed": m.get("ollama.tps"), "total": int(m.get("inference.total")), "models": []}
+    base = {"online": False, "version": "unreachable", "accel": "n/a", "speed": m.get("ollama.tps"), "total": int(m.get("inference.total")),
+            "models": [], "chatModels": [], "configuredDefaultChatModel": ctx.settings.default_model,
+            "selectedChatModel": None, "configuredDefaultAvailable": False}
     try:
         version, tags, loaded = ctx.ollama.version(), ctx.ollama.tags(), ctx.ollama.ps()
     except OllamaUnavailable:
@@ -292,7 +313,17 @@ def ollama_status(ctx, req):
         models.append({"id": name, "label": name.split(":")[0].upper(), "params": (t.get("details") or {}).get("parameter_size", "n/a"),
                        "status": "ONLINE" if name in in_mem else "STANDBY", "context": _context_len(ctx, name),
                        "requests": int(n), "avgResponse": f"{ms / n / 1000:.2f}s" if n else "n/a", "sizeGb": round((t.get("size") or 0) / 1e9, 1)})
-    return {**base, "online": True, "version": version, "accel": accel, "models": models}
+    chat_models = [item for item in models if "embed" not in item["id"].lower()]
+    configured = ctx.settings.default_model
+    selected = next((item for item in chat_models if item["id"] == configured), None)
+    if selected is None and configured:
+        selected = next((item for item in chat_models if item["id"].split(":")[0] == configured.split(":")[0]), None)
+    available = selected is not None
+    selected = selected or (chat_models[0] if chat_models else None)
+    if selected:
+        chat_models = [selected] + [item for item in chat_models if item["id"] != selected["id"]]
+    return {**base, "online": True, "version": version, "accel": accel, "models": models, "chatModels": chat_models,
+            "selectedChatModel": selected["id"] if selected else None, "configuredDefaultAvailable": available}
 
 
 def ollama_benchmark(ctx, req):
@@ -344,6 +375,50 @@ def slack_test(ctx, req):
 
 def audit_head(ctx, req):
     return {**ctx.audit.head(), "note": "Record this hash somewhere an attacker with database access cannot reach (print it, sign it, copy it to write-once media). A chain without an external anchor can be rewritten wholesale."}
+
+
+def audit_checkpoint(ctx, req):
+    # The checkpoint anchors this audit event itself. The response has only the
+    # five portable fields; the client downloads it to separately controlled storage.
+    entry = ctx.audit.append(user=req.operator, action="Audit checkpoint generated for external storage", component="Audit",
+                             risk="LOW", decision="ALLOW", classification="INTERNAL", payload="audit:checkpoint:issued")
+    return {"sequence": int(entry["id"].removeprefix("EVT-")), "eventId": entry["id"], "hash": entry["hash"],
+            "checkpointTime": utcstamp(), "formatVersion": 1}
+
+
+def _checkpoint_failure(ctx, req, raw: bytes, code: str, message: str) -> dict:
+    """Audit each distinct failure, suppressing repeats for five minutes to avoid refresh noise."""
+    fingerprint = hashlib.sha256(raw).hexdigest()
+    key = (str(ctx.settings.db_path.resolve()), code, fingerprint)
+    now = time.monotonic()
+    with _checkpoint_failure_lock:
+        for old_key, until in list(_checkpoint_failure_seen.items()):
+            if until <= now:
+                _checkpoint_failure_seen.pop(old_key, None)
+        if key not in _checkpoint_failure_seen:
+            if len(_checkpoint_failure_seen) >= 512:
+                _checkpoint_failure_seen.pop(next(iter(_checkpoint_failure_seen)))
+            _checkpoint_failure_seen[key] = now + _CHECKPOINT_FAILURE_COOLDOWN
+            ctx.audit.append(user=req.operator, action=f"Audit checkpoint check failed: {code}", component="Audit Integrity", risk="HIGH",
+                             decision="BLOCK", classification="INTERNAL", payload=f"audit:checkpoint:failed:{code}:{fingerprint[:16]}")
+    return {"ok": False, "reasonCode": code, "message": message}
+
+
+def audit_checkpoint_verify(ctx, req):
+    raw = req.body or b""
+    if len(raw) > _CHECKPOINT_MAX_BYTES:
+        return _checkpoint_failure(ctx, req, raw, "checkpoint_too_large", "Checkpoint file must be 4 KB or smaller.")
+    try:
+        checkpoint = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return _checkpoint_failure(ctx, req, raw, "checkpoint_malformed", "Checkpoint is not valid UTF-8 JSON.")
+    try:
+        result = ctx.audit.verify_checkpoint(checkpoint)
+    except Exception:
+        return _checkpoint_failure(ctx, req, raw, "checkpoint_verification_error", "The checkpoint could not be checked because of an internal verification error.")
+    if not result["ok"]:
+        _checkpoint_failure(ctx, req, raw, result["reasonCode"], result["message"])
+    return result
 
 
 def health_view(ctx, req):
