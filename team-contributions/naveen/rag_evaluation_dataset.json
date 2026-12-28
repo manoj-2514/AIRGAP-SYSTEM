@@ -1,0 +1,25 @@
+{
+  "description": "Entirely fictional retrieval benchmark. Each passage is one document for document-level evaluation. All classifications are illustrative.",
+  "documents": [
+    {"id": "D01", "classification": "PUBLIC", "passage": "The fictional Amber Library lends books for fourteen days. Readers may renew a loan once at the desk."},
+    {"id": "D02", "classification": "PUBLIC", "passage": "The Amber Library opens at nine on weekdays and closes at five on Saturdays."},
+    {"id": "D03", "classification": "INTERNAL", "passage": "The fictional Cedar workshop holds equipment training on Tuesdays. The workshop coordinator schedules training sessions."},
+    {"id": "D04", "classification": "CONFIDENTIAL", "passage": "The fictional Cedar workshop allocates 42 tokens to its autumn training budget."},
+    {"id": "D05", "classification": "RESTRICTED", "passage": "The fictional Quartz observatory calls its winter calibration exercise Silver Lantern."},
+    {"id": "D06", "classification": "INTERNAL", "passage": "The Quartz observatory records calibration results in a blue notebook after each exercise."},
+    {"id": "D07", "classification": "PUBLIC", "passage": "The fictional Maple garden grows mint and thyme in raised beds. Garden visits are free."},
+    {"id": "D08", "classification": "CONFIDENTIAL", "passage": "The Maple garden sets aside 18 tokens for autumn seed purchases."}
+  ],
+  "questions": [
+    {"id": "Q01", "question": "How long does the Amber Library lend books?", "relevant_document_ids": ["D01"], "answer_present": true},
+    {"id": "Q02", "question": "When does the Amber Library close on Saturdays?", "relevant_document_ids": ["D02"], "answer_present": true},
+    {"id": "Q03", "question": "When does Cedar workshop hold equipment training?", "relevant_document_ids": ["D03"], "answer_present": true},
+    {"id": "Q04", "question": "What is the Cedar workshop autumn training budget?", "relevant_document_ids": ["D04"], "answer_present": true},
+    {"id": "Q05", "question": "What is the winter calibration exercise at Quartz observatory called?", "relevant_document_ids": ["D05"], "answer_present": true},
+    {"id": "Q06", "question": "Where does Quartz observatory record calibration results?", "relevant_document_ids": ["D06"], "answer_present": true},
+    {"id": "Q07", "question": "What does Maple garden grow and what are autumn seed purchases budgeted at?", "relevant_document_ids": ["D07", "D08"], "answer_present": true},
+    {"id": "Q08", "question": "What is the Amber Library fine for late books?", "relevant_document_ids": [], "answer_present": false},
+    {"id": "Q09", "question": "Who founded the Quartz observatory?", "relevant_document_ids": [], "answer_present": false},
+    {"id": "Q10", "question": "How many visitors can the Maple garden accommodate?", "relevant_document_ids": [], "answer_present": false}
+  ]
+}
